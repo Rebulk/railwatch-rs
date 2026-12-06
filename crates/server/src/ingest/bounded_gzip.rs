@@ -47,13 +47,25 @@ pub fn verify(compressed: &[u8], max_bytes: u64, expected: i64, utf8: bool) -> R
     }
 }
 
+/// Inflate a single gzip member up to `max_bytes`, refusing trailing data.
+pub fn inflate(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, GzipError> {
+    let mut out = Vec::new();
+    inflate_bounded(compressed, max_bytes as u64, &mut out)?;
+    Ok(out)
+}
+
 /// One gzip member, bounded, trailing data refused (as each_chunk does).
 fn inflate_bounded(compressed: &[u8], max_bytes: u64, out: &mut Vec<u8>) -> Result<u64, GzipError> {
     let mut gz = crate::ingest::payload::GzipMember::new(compressed);
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = gz.read(&mut buf).map_err(|e| GzipError::Malformed(format!("invalid gzip stream: {e}")))?;
+        let remaining = (max_bytes.saturating_add(1)).saturating_sub(total) as usize;
+        let want = buf.len().min(remaining);
+        if want == 0 {
+            return Err(GzipError::TooLarge(format!("decompressed content exceeds {max_bytes} bytes")));
+        }
+        let n = gz.read(&mut buf[..want]).map_err(|e| GzipError::Malformed(format!("invalid gzip stream: {e}")))?;
         if n == 0 {
             break;
         }

@@ -48,10 +48,12 @@ pub fn rate_limit() -> FixedWindow<(&'static str, i64)> {
     FixedWindow::new(RATE_LIMIT)
 }
 
-/// Every /api path: the handler routes them itself (Rails' routes plus
-/// the `.format` suffix and the trailing slash Rails accepts).
+/// Every /api/v1 path: the handler routes them itself (Rails' routes plus
+/// the `.format` suffix and the trailing slash Rails accepts). Narrowing to
+/// `/api/v1/{*rest}` leaves `/api/{project_id}/envelope/` to fall through to
+/// the ingest router (`http.rs`).
 pub fn routes() -> Router<Arc<WebState>> {
-    Router::new().route("/api/{*rest}", axum::routing::any(handle))
+    Router::new().route("/api/v1/{*rest}", axum::routing::any(handle))
 }
 
 async fn handle(State(state): State<Arc<WebState>>, req: Request) -> Response {
