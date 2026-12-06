@@ -93,6 +93,13 @@ pub fn new_token() -> String {
     format!("rw_{}", base58(44))
 }
 
+/// `"rws_" + SecureRandom.base58(44)`: dedicated Sentry Envelope DSN key.
+/// Authorizes ONLY `POST /api/{project_id}/envelope/` and never native
+/// `/ingest*` write endpoints (deploys, Kamal markers, source maps).
+pub fn new_sentry_token() -> String {
+    format!("rws_{}", base58(44))
+}
+
 pub fn now_db() -> String {
     crate::time::quoted_date_micros(crate::time::now_micros())
 }
@@ -302,7 +309,7 @@ impl Control {
         })
     }
 
-    /// Environment.authenticate
+    /// Environment.authenticate (native ingest token `rw_...` only).
     pub fn authenticate(&self, token: &str) -> rusqlite::Result<Option<Environment>> {
         if token.is_empty() {
             return Ok(None);
@@ -313,6 +320,37 @@ impl Control {
             c.prepare_cached(&format!("SELECT {COLUMNS} {FROM} WHERE e.token_digest = ?1"))?
                 .query_row(params![d, month_start(&month)], |r| self.ingest_row(r, &month))
                 .optional()
+        })
+    }
+
+    /// Authenticate a dedicated Sentry envelope DSN key (`rws_...` only).
+    /// Never matches the native environment ingest token (`token_digest`).
+    pub fn authenticate_sentry(&self, token: &str) -> rusqlite::Result<Option<Environment>> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let d = digest(token);
+        let month = month_of(crate::time::now_micros());
+        self.with(|c| {
+            c.prepare_cached(&format!("SELECT {COLUMNS} {FROM} WHERE e.sentry_token_digest = ?1"))?
+                .query_row(params![d, month_start(&month)], |r| self.ingest_row(r, &month))
+                .optional()
+        })
+    }
+
+    /// Mint or rotate the dedicated Sentry envelope DSN key for an environment.
+    pub fn rotate_sentry_token(&self, environment_id: i64) -> rusqlite::Result<String> {
+        self.with(|c| rotate_sentry_token(c, environment_id))
+    }
+
+    /// Mint or rotate the dedicated Sentry envelope DSN key for an environment
+    /// identified by slug. Returns `None` if no environment has that slug.
+    pub fn rotate_sentry_token_by_slug(&self, slug: &str) -> rusqlite::Result<Option<String>> {
+        self.with(|c| {
+            let Some(id): Option<i64> = c.query_row("SELECT id FROM environments WHERE slug = ?", [slug], |r| r.get(0)).optional()? else {
+                return Ok(None);
+            };
+            rotate_sentry_token(c, id).map(Some)
         })
     }
 
@@ -688,6 +726,16 @@ pub fn rotate_token(tx: &Connection, environment_id: i64) -> rusqlite::Result<St
     let token = new_token();
     tx.execute(
         "UPDATE environments SET token_digest = ?, token_prefix = ?, updated_at = ? WHERE id = ?",
+        params![digest(&token), &token[..12], now_db(), environment_id],
+    )?;
+    Ok(token)
+}
+
+/// Mint or rotate an environment's dedicated Sentry envelope DSN key (`rws_...`).
+pub fn rotate_sentry_token(tx: &Connection, environment_id: i64) -> rusqlite::Result<String> {
+    let token = new_sentry_token();
+    tx.execute(
+        "UPDATE environments SET sentry_token_digest = ?, sentry_token_prefix = ?, updated_at = ? WHERE id = ?",
         params![digest(&token), &token[..12], now_db(), environment_id],
     )?;
     Ok(token)

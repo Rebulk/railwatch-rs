@@ -20,6 +20,7 @@ struct Server {
     dir: TempDir,
     control: Arc<Control>,
     token: String,
+    sentry_token: String,
     env_id: i64,
 }
 
@@ -52,6 +53,7 @@ fn start(ip_limit: u64, env_limit: u64) -> Server {
     let control = Arc::new(Control::open_with(&dir.join("control.sqlite3"), true).unwrap());
     let token = control::new_token();
     let env = control.create("test-env", &control::digest(&token), 30).unwrap();
+    let sentry_token = control.rotate_sentry_token(env.id).unwrap();
     let (std_listener, addr) = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let a = l.local_addr().unwrap();
@@ -83,7 +85,7 @@ fn start(ip_limit: u64, env_limit: u64) -> Server {
             axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
-    Server { addr, dir: TempDir(dir), control, token, env_id: env.id }
+    Server { addr, dir: TempDir(dir), control, token, sentry_token, env_id: env.id }
 }
 
 fn request(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) {
@@ -112,6 +114,22 @@ fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
 impl Server {
     fn tenant(&self) -> rusqlite::Connection {
         railwatch_server::dashboard::pool::open_tenant_reader(&self.dir.0.join("telemetry"), "test-env").unwrap()
+    }
+
+    fn exception_count(&self) -> i64 {
+        let dir = self.dir.0.join("telemetry");
+        if railwatch_server::storage::Layout::detect(&dir, "test-env").is_none() {
+            return 0;
+        }
+        self.tenant().query_row("SELECT COUNT(*) FROM exceptions", [], |r| r.get(0)).unwrap()
+    }
+
+    fn has_execution_id(&self, execution_id: &str) -> bool {
+        let dir = self.dir.0.join("telemetry");
+        if railwatch_server::storage::Layout::detect(&dir, "test-env").is_none() {
+            return false;
+        }
+        self.tenant().query_row("SELECT COUNT(*) FROM exceptions WHERE execution_id = ?", [execution_id], |r| r.get::<_, i64>(0)).unwrap() > 0
     }
 
     fn wait_for_issues(&self, min_count: i64) -> i64 {
@@ -181,7 +199,7 @@ fn build_sentry_envelope(event_id: &str, class: &str, msg: &str, file: &str, lin
 fn x_sentry_auth_header_ingests_exception_and_creates_open_issue() {
     let s = start(0, 0);
     let body = build_sentry_envelope("9ec79c33ec9942ab8353589fcb2e04dc", "CheckoutFailed", "payment gateway timeout", "src/checkout.rs", 42, "acme");
-    let auth = format!("Sentry sentry_version=7, sentry_client=sentry.rust/0.34.0, sentry_key={}", s.token);
+    let auth = format!("Sentry sentry_version=7, sentry_client=sentry.rust/0.34.0, sentry_key={}", s.sentry_token);
     let (status, headers, resp) =
         request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", auth), ("Content-Type", "application/x-sentry-envelope".into())], &body);
     assert_eq!(status, 200);
@@ -229,7 +247,7 @@ fn x_sentry_auth_header_ingests_exception_and_creates_open_issue() {
 fn query_sentry_key_with_gzip_and_bearer_auth_work_and_group_occurrences() {
     let s = start(0, 0);
     let body1 = build_sentry_envelope("11111111111111111111111111111111", "TypeError", "Cannot read properties of null (order #1)", "src/App.tsx", 99, "beta");
-    let path = format!("/api/production/envelope?sentry_version=7&sentry_key={}", s.token);
+    let path = format!("/api/production/envelope?sentry_version=7&sentry_key={}", s.sentry_token);
     let (status, headers, resp) =
         request(s.addr, "POST", &path, &[("Content-Encoding", "gzip".into()), ("Content-Type", "text/plain;charset=UTF-8".into())], &gzip(&body1));
     assert_eq!(status, 200);
@@ -239,7 +257,7 @@ fn query_sentry_key_with_gzip_and_bearer_auth_work_and_group_occurrences() {
 
     // A second occurrence of the same exception via Authorization: Bearer groups into the same issue!
     let body2 = build_sentry_envelope("22222222222222222222222222222222", "TypeError", "Cannot read properties of null (order #2)", "src/App.tsx", 99, "beta");
-    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("Authorization", format!("Bearer {}", s.token))], &body2);
+    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("Authorization", format!("Bearer {}", s.sentry_token))], &body2);
     assert_eq!(status, 200);
 
     let started = Instant::now();
@@ -278,26 +296,31 @@ fn cors_preflight_auth_errors_size_limits_and_malformed_envelopes() {
 
     // Body > MAX_BYTES returns 413.
     let (status, headers, _) =
-        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token))], &vec![b'x'; MAX_BYTES + 1]);
+        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], &vec![b'x'; MAX_BYTES + 1]);
     assert_eq!(status, 413);
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
 
     // Gzip bomb (small compressed body that inflates past MAX_BYTES) returns 413.
     let bomb = gzip(&vec![b' '; MAX_BYTES + 1024]);
     assert!(bomb.len() < 100 * 1024, "compressed bomb is tiny");
-    let (status, headers, _) =
-        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token)), ("Content-Encoding", "gzip".into())], &bomb);
+    let (status, headers, _) = request(
+        s.addr,
+        "POST",
+        "/api/1/envelope/",
+        &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token)), ("Content-Encoding", "gzip".into())],
+        &bomb,
+    );
     assert_eq!(status, 413);
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
 
     // Bad-token attempts count toward IP rate limit and return 429 once full.
     let s_rl = start(2, 0);
-    let bad = |xff: &str| request(s_rl.addr, "POST", "/api/1/envelope/?sentry_key=rw_bad", &[("X-Forwarded-For", xff.into())], b"{}\n").0;
+    let bad = |xff: &str| request(s_rl.addr, "POST", "/api/1/envelope/?sentry_key=rws_bad", &[("X-Forwarded-For", xff.into())], b"{}\n").0;
     assert_eq!([bad("198.51.100.7"), bad("198.51.100.7"), bad("198.51.100.7")], [401, 401, 429]);
 
     // Malformed envelope returns 400.
     let (status, headers, body) =
-        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token))], b"not valid json\n");
+        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], b"not valid json\n");
     assert_eq!(status, 400);
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
     let err: Value = serde_json::from_slice(&body).unwrap();
@@ -308,24 +331,129 @@ fn cors_preflight_auth_errors_size_limits_and_malformed_envelopes() {
         s.addr,
         "POST",
         "/api/1/envelope/",
-        &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token)), ("Content-Encoding", "gzip".into())],
+        &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token)), ("Content-Encoding", "gzip".into())],
         b"not gzip",
     );
     assert_eq!(status, 400);
 
+    // Mismatched header vs payload event_id returns 400.
+    let mismatched =
+        b"{\"event_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n{\"type\":\"event\"}\n{\"event_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"message\":\"bad\"}\n";
+    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], mismatched);
+    assert_eq!(status, 400);
+
+    // Fingerprint expansion bomb returns 400.
+    let fp_bomb = json!({
+        "event_id": "cccccccccccccccccccccccccccccccc",
+        "fingerprint": vec!["{{ default }}"; 40],
+        "exception": {"values": [{"type": "Bomb", "value": "boom", "stacktrace": {"frames": [{"filename": "src/a.rs", "lineno": 1, "function": "f", "in_app": true}]}}]}
+    });
+    let fp_bomb_body = format!("{{}}\n{{\"type\":\"event\"}}\n{fp_bomb}\n");
+    let (status, _, _) =
+        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], fp_bomb_body.as_bytes());
+    assert_eq!(status, 400);
+
     // Session-only envelope returns 200 without creating exceptions.
+    let before_session = s.exception_count();
     let session_only = b"{\"sent_at\":\"2026-01-01T00:00:00Z\"}\n{\"type\":\"session\"}\n{\"sid\":\"s1\",\"status\":\"ok\"}\n";
-    let (status, _, resp) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token))], session_only);
+    let (status, _, resp) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], session_only);
     assert_eq!(status, 200);
     assert_eq!(serde_json::from_slice::<Value>(&resp).unwrap(), json!({"id": ""}));
+    assert_eq!(s.exception_count(), before_session, "session-only envelope must not insert exceptions");
 
-    // Paused environment answers 200 and stores nothing.
+    // Event without explicit event_id generates an ID once and persists it on execution_id.
+    let no_id_body = format!("{{}}\n{{\"type\":\"event\"}}\n{}\n", json!({"timestamp": now(), "message": "generated id check"}));
+    let (status, _, resp) =
+        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], no_id_body.as_bytes());
+    assert_eq!(status, 200);
+    let generated_id = serde_json::from_slice::<Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(generated_id.len(), 32);
+    assert!(s.has_execution_id(&generated_id), "response id must match stored execution_id");
+
+    // Paused environment answers 200 and stores nothing (verified via before/after row count & event ID absence).
     s.control.conn().execute("UPDATE environments SET paused_at = '2026-01-01 00:00:00' WHERE id = ?", [s.env_id]).unwrap();
-    let valid = build_sentry_envelope("33333333333333333333333333333333", "PausedError", "ignored", "src/main.rs", 1, "acme");
-    let (status, _, resp) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token))], &valid);
+    let before_paused = s.exception_count();
+    let paused_id = "33333333333333333333333333333333";
+    let valid = build_sentry_envelope(paused_id, "PausedError", "ignored", "src/main.rs", 1, "acme");
+    let (status, _, resp) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], &valid);
     assert_eq!(status, 200);
     assert_eq!(serde_json::from_slice::<Value>(&resp).unwrap()["reason"], "paused");
-    assert_eq!(s.wait_for_issues(0), 0);
+    assert_eq!(s.exception_count(), before_paused, "paused environment must not insert exceptions");
+    assert!(!s.has_execution_id(paused_id), "paused event id must not be stored");
+}
+
+#[test]
+fn sentry_dsn_token_and_native_ingest_token_are_strictly_isolated() {
+    let s = start(0, 0);
+    let body = build_sentry_envelope("77777777777777777777777777777777", "TokenScopeError", "boom", "src/main.rs", 10, "acme");
+
+    // Native rw_ environment token is rejected on the public Sentry envelope route
+    // regardless of auth transport (X-Sentry-Auth, Bearer, or ?sentry_key=).
+    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.token))], &body);
+    assert_eq!(status, 401, "native ingest token must not work in X-Sentry-Auth");
+    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("Authorization", format!("Bearer {}", s.token))], &body);
+    assert_eq!(status, 401, "native ingest token must not work as Bearer on envelope route");
+    let (status, _, _) = request(s.addr, "POST", &format!("/api/1/envelope/?sentry_key={}", s.token), &[], &body);
+    assert_eq!(status, 401, "native ingest token must not work in sentry_key query");
+
+    // Dedicated Sentry DSN token (rws_) succeeds on the envelope route...
+    let (status, _, _) = request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], &body);
+    assert_eq!(status, 200);
+
+    // ...and is rejected on native ingest, ping, deploys, kamal, and sourcemaps.
+    let sentry_bearer = [("Authorization", format!("Bearer {}", s.sentry_token))];
+    assert_eq!(request(s.addr, "GET", "/ingest/ping", &sentry_bearer, b"").0, 401);
+    assert_eq!(request(s.addr, "POST", "/ingest", &sentry_bearer, b"{}").0, 401);
+    assert_eq!(
+        request(
+            s.addr,
+            "POST",
+            "/ingest/deploys",
+            &[("Authorization", format!("Bearer {}", s.sentry_token)), ("Content-Type", "application/json".into())],
+            br#"{"deploy":"sha-1"}"#,
+        )
+        .0,
+        401,
+        "Sentry DSN token must never authorize /ingest/deploys"
+    );
+    assert_eq!(
+        request(
+            s.addr,
+            "POST",
+            "/ingest/kamal",
+            &[("Authorization", format!("Bearer {}", s.sentry_token)), ("Content-Type", "application/json".into())],
+            br#"{"hosts":["web-1"]}"#,
+        )
+        .0,
+        401,
+        "Sentry DSN token must never authorize /ingest/kamal"
+    );
+    assert_eq!(
+        request(
+            s.addr,
+            "POST",
+            "/ingest/sourcemaps",
+            &[("Authorization", format!("Bearer {}", s.sentry_token)), ("X-Railwatch-Deploy", "sha-1".into()), ("X-Railwatch-Filename", "app.js.map".into()),],
+            b"{\"version\":3}",
+        )
+        .0,
+        401,
+        "Sentry DSN token must never authorize /ingest/sourcemaps"
+    );
+
+    // Native ingest token still works on native endpoints.
+    assert_eq!(request(s.addr, "GET", "/ingest/ping", &[("Authorization", format!("Bearer {}", s.token))], b"").0, 200);
+    assert_eq!(
+        request(
+            s.addr,
+            "POST",
+            "/ingest/deploys",
+            &[("Authorization", format!("Bearer {}", s.token)), ("Content-Type", "application/json".into())],
+            br#"{"deploy":"sha-1"}"#,
+        )
+        .0,
+        201
+    );
 }
 
 #[test]
@@ -339,7 +467,8 @@ fn full_mounted_server_routes_sentry_envelope_past_web_api() {
     cfg.secret_key_base = Some("a".repeat(64));
     let control = Arc::new(Control::open_with(&cfg.control_path(), true).unwrap());
     let token = control::new_token();
-    control.create("mounted-env", &control::digest(&token), 30).unwrap();
+    let env = control.create("mounted-env", &control::digest(&token), 30).unwrap();
+    let sentry_token = control.rotate_sentry_token(env.id).unwrap();
 
     let (std_listener, addr) = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -379,10 +508,16 @@ fn full_mounted_server_routes_sentry_envelope_past_web_api() {
     });
 
     let body = build_sentry_envelope("44444444444444444444444444444444", "MountedError", "boom", "src/lib.rs", 7, "acme");
-    let (status, headers, resp) = request(addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={token}"))], &body);
+    let (status, headers, resp) = request(addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={sentry_token}"))], &body);
     assert_eq!(status, 200);
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
     assert_eq!(serde_json::from_slice::<Value>(&resp).unwrap(), json!({"id": "44444444444444444444444444444444"}));
+
+    // Project id `v1` is reserved for the REST API and rejected consistently.
+    let (v1_post, _, _) = request(addr, "POST", "/api/v1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={sentry_token}"))], &body);
+    assert_eq!(v1_post, 404);
+    let (v1_opt, _, _) = request(addr, "OPTIONS", "/api/v1/envelope/", &[], b"");
+    assert_eq!(v1_opt, 404);
 
     // /api/v1 still routes to the REST API (returns 401 JSON without an API token).
     let (api_status, _, _) = request(addr, "GET", "/api/v1/me", &[], b"");

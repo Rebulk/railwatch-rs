@@ -81,7 +81,7 @@ pub struct Report {
 }
 
 fn columns(c: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
-    c.prepare(&format!("SELECT name FROM {schema}.pragma_table_info(?)"))?.query_map([table], |r| r.get(0))?.collect()
+    c.prepare("SELECT name FROM pragma_table_info(?1, ?2)")?.query_map(rusqlite::params![table, schema], |r| r.get(0))?.collect()
 }
 
 fn tables(c: &Connection, schema: &str) -> rusqlite::Result<Vec<String>> {

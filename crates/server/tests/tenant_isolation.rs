@@ -1725,8 +1725,10 @@ fn account_a_ingest_key_only_ever_writes_to_its_own_environment() {
     if r.status >= 300 {
         failures.push(format!("sourcemaps -> {} {}", r.status, r.body));
     }
-    // Sentry envelope targeting B's slug in the path, authenticated with A's key:
-    // auth is strictly token-bound, so it lands in A's tenant and never in B's.
+    // Sentry envelope targeting B's slug in the path:
+    // 1) A's native ingest key must be rejected (401) on the public DSN route.
+    // 2) A's dedicated Sentry DSN key is strictly token-bound, so it lands in
+    //    A's own tenant and never in B's, and cannot write deploys/sourcemaps.
     let sentry_event = json!({
         "event_id": "55555555555555555555555555555555",
         "timestamp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 5.0,
@@ -1735,6 +1737,17 @@ fn account_a_ingest_key_only_ever_writes_to_its_own_environment() {
     let sentry_body = format!("{{\"event_id\":\"55555555555555555555555555555555\"}}\n{{\"type\":\"event\"}}\n{sentry_event}\n");
     let r =
         raw(fx.s.addr, "POST", &format!("/api/{}/envelope/", be.slug), &[("X-Sentry-Auth".into(), format!("Sentry sentry_key={key}"))], sentry_body.as_bytes());
+    if r.status != 401 {
+        failures.push(format!("native ingest key accepted on sentry envelope -> {} {}", r.status, r.body));
+    }
+    let sentry_key = fx.s.control.rotate_sentry_token(own.id).unwrap();
+    let r = raw(
+        fx.s.addr,
+        "POST",
+        &format!("/api/{}/envelope/", be.slug),
+        &[("X-Sentry-Auth".into(), format!("Sentry sentry_key={sentry_key}"))],
+        sentry_body.as_bytes(),
+    );
     if r.status != 200 {
         failures.push(format!("sentry envelope -> {} {}", r.status, r.body));
     }
@@ -1747,6 +1760,21 @@ fn account_a_ingest_key_only_ever_writes_to_its_own_environment() {
     }
     if b_tenant_count(fx, "SELECT count(*) FROM exceptions WHERE message LIKE '%ACQ-SENTRY-PROBE%'") != 0 {
         failures.push("the Sentry probe exception landed in one of B's environments".into());
+    }
+    for (path, extra_headers, body) in [
+        ("/ingest/deploys", vec![("Content-Type".into(), "application/json".into())], br#"{"deploy":"sentry-should-fail"}"#.as_slice()),
+        (
+            "/ingest/sourcemaps",
+            vec![("X-Railwatch-Deploy".into(), "d1".into()), ("X-Railwatch-Filename".into(), "a.js.map".into())],
+            br#"{"version":3}"#.as_slice(),
+        ),
+    ] {
+        let mut h = vec![("Authorization".into(), format!("Bearer {sentry_key}"))];
+        h.extend(extra_headers);
+        let r = raw(fx.s.addr, "POST", path, &h, body);
+        if r.status != 401 {
+            failures.push(format!("sentry DSN key accepted on {path} -> {} {}", r.status, r.body));
+        }
     }
     for (method, path) in [("GET", "/api/v1/applications".to_string()), ("GET", format!("/api/v1/applications/{}/environments/{}/logs", b.apps[0].id, be.id))] {
         let r = api(&fx.s, key, method, &path, None);

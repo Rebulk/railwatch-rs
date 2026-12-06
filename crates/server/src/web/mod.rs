@@ -25,6 +25,11 @@ pub mod issues;
 pub mod mailer;
 pub mod mcp;
 pub(crate) mod mcp_summary;
+
+#[cfg(test)]
+pub(crate) fn strip_personal_context(context: &mut serde_json::Value) {
+    mcp::security::strip_personal_context(context);
+}
 pub mod params;
 pub mod proxy_auth;
 pub mod redirect_host;

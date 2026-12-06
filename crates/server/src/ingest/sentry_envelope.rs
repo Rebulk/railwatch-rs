@@ -21,6 +21,16 @@ const MAX_FRAMES: usize = 256;
 const MAX_BREADCRUMBS: usize = 50;
 /// Target ceiling for the serialized `context` string (column limit is 65,536).
 const CONTEXT_SOFT_LIMIT: usize = 60 * 1024;
+/// Maximum number of parts in an expanded fingerprint.
+const MAX_FINGERPRINT_PARTS: usize = 64;
+/// Maximum cumulative byte length across all parts in an expanded fingerprint.
+const MAX_FINGERPRINT_BYTES: usize = 16 * 1024;
+/// Maximum length of an extracted `User-Agent` header stored under
+/// `context.browser.user_agent` (stripped for readers without `security` scope).
+const MAX_USER_AGENT_BYTES: usize = 512;
+/// Safe, non-credential, non-client-identifying request headers kept in
+/// `context.request.headers`.
+const SAFE_REQUEST_HEADERS: [&str; 5] = ["accept", "content-type", "host", "origin", "x-request-id"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeError {
@@ -91,8 +101,8 @@ pub fn parse_bytes(raw: &[u8], gzip: bool, received_at_secs: f64) -> Result<Pars
     let Some(header_obj) = header_val.as_object() else {
         return Err(EnvelopeError::Malformed("envelope header must be a JSON object".into()));
     };
-    let header = parse_envelope_header(header_obj);
-    let mut response_event_id = header.event_id.clone();
+    let header = parse_envelope_header(header_obj)?;
+    let mut response_event_id: Option<String> = None;
 
     let mut records = Vec::new();
     let mut skipped_items = 0usize;
@@ -147,10 +157,23 @@ pub fn parse_bytes(raw: &[u8], gzip: bool, received_at_secs: f64) -> Result<Pars
             let Some(event_obj) = event_val.as_object() else {
                 return Err(EnvelopeError::Malformed("event payload must be a JSON object".into()));
             };
-            if response_event_id.is_none() {
-                response_event_id = non_blank_str(event_obj.get("event_id"));
+            let payload_event_id = non_blank_str(event_obj.get("event_id"));
+            if let Some(ref id) = payload_event_id
+                && !is_valid_identifier(id)
+            {
+                return Err(EnvelopeError::Malformed("invalid event_id".into()));
             }
-            records.push(map_event(event_obj, &header, received_at_secs));
+            if let (Some(h), Some(p)) = (header.event_id.as_deref(), payload_event_id.as_deref())
+                && h != p
+            {
+                return Err(EnvelopeError::Malformed("envelope header event_id does not match event payload event_id".into()));
+            }
+            let resolved_event_id = payload_event_id.or_else(|| header.event_id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            let record = map_event(event_obj, &header, &resolved_event_id, received_at_secs)?;
+            if response_event_id.is_none() {
+                response_event_id = Some(resolved_event_id);
+            }
+            records.push(record);
         } else {
             skipped_items += 1;
         }
@@ -184,12 +207,17 @@ fn consume_optional_newline(body: &[u8], pos: usize) -> usize {
     }
 }
 
-fn parse_envelope_header(obj: &JsonMap<String, JsonValue>) -> EnvelopeHeader {
+fn parse_envelope_header(obj: &JsonMap<String, JsonValue>) -> Result<EnvelopeHeader, EnvelopeError> {
     let event_id = non_blank_str(obj.get("event_id"));
+    if let Some(ref id) = event_id
+        && !is_valid_identifier(id)
+    {
+        return Err(EnvelopeError::Malformed("invalid envelope header event_id".into()));
+    }
     let sent_at = obj.get("sent_at").and_then(parse_timestamp);
     let sdk = obj.get("sdk").and_then(format_sdk);
     let trace_id = obj.get("trace").and_then(|t| non_blank_str(t.get("trace_id")));
-    EnvelopeHeader { event_id, sent_at, sdk, trace_id }
+    Ok(EnvelopeHeader { event_id, sent_at, sdk, trace_id })
 }
 
 fn format_sdk(sdk: &JsonValue) -> Option<String> {
@@ -202,7 +230,7 @@ fn format_sdk(sdk: &JsonValue) -> Option<String> {
     Some(truncate_chars(&combined, 128))
 }
 
-fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, received_at_secs: f64) -> Value {
+fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, event_id: &str, received_at_secs: f64) -> Result<Value, EnvelopeError> {
     let timestamp = event.get("timestamp").and_then(parse_timestamp).or(header.sent_at).unwrap_or(received_at_secs);
     let deploy = non_blank_str(event.get("release"));
     let server = non_blank_str(event.get("server_name"));
@@ -210,8 +238,7 @@ fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, receiv
     let tenant = tag_str(&tags, "org").or_else(|| tag_str(&tags, "tenant"));
     let user = extract_user_ref(event.get("user"));
 
-    let event_id = non_blank_str(event.get("event_id")).or_else(|| header.event_id.clone());
-    let execution_id = event_id.as_deref().filter(|s| is_valid_identifier(s)).map(str::to_string);
+    let execution_id = Some(event_id.to_string());
     let trace_id = event
         .get("contexts")
         .and_then(|c| c.get("trace"))
@@ -246,14 +273,14 @@ fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, receiv
         None => (non_blank_str(event.get("culprit")), None, None),
     };
 
-    let (fingerprint, fingerprint_source) = build_fingerprint(event, &class, &message, file.as_deref(), line, culprit_function.as_deref());
+    let (fingerprint, fingerprint_source) = build_fingerprint(event, &class, &message, file.as_deref(), line, culprit_function.as_deref())?;
     let group = group_hash(&fingerprint);
-    let context = build_context_json(event, &tags, event_id.as_deref());
+    let context = build_context_json(event, &tags, Some(event_id));
 
     let frames_value = Value::Array(mapped_frames.into_iter().map(|f| f.value).collect());
     let fp_value = Value::Array(fingerprint.into_iter().map(Value::from).collect());
 
-    rhash! {
+    Ok(rhash! {
         "v" => 1i64,
         "t" => "exception",
         "timestamp" => timestamp,
@@ -277,7 +304,7 @@ fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, receiv
         "tenant" => tenant,
         "fingerprint" => fp_value,
         "fingerprint_source" => fingerprint_source,
-    }
+    })
 }
 
 fn extract_exception_values(event: &JsonMap<String, JsonValue>) -> Vec<&JsonMap<String, JsonValue>> {
@@ -405,7 +432,7 @@ fn build_fingerprint(
     file: Option<&str>,
     line: Option<i64>,
     function: Option<&str>,
-) -> (Vec<String>, &'static str) {
+) -> Result<(Vec<String>, &'static str), EnvelopeError> {
     let default_fp = || -> Vec<String> {
         let mut parts = vec![class.to_string()];
         if let Some(f) = file {
@@ -425,31 +452,66 @@ fn build_fingerprint(
     };
 
     if let Some(raw_fp) = event.get("fingerprint").and_then(JsonValue::as_array) {
-        let items: Vec<String> = raw_fp
-            .iter()
-            .filter_map(|v| match v {
-                JsonValue::String(s) if !s.is_empty() => Some(s.clone()),
-                JsonValue::Number(n) => Some(n.to_string()),
-                JsonValue::Bool(b) => Some(b.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !items.is_empty() {
-            let only_default = items.len() == 1 && items[0] == "{{ default }}";
-            let mut resolved = Vec::new();
-            for item in items {
-                if item == "{{ default }}" {
-                    resolved.extend(default_fp());
-                } else {
-                    resolved.push(item);
+        let mut resolved = Vec::new();
+        let mut default_cache: Option<(Vec<String>, usize)> = None;
+        let mut total_parts: usize = 0;
+        let mut total_bytes: usize = 0;
+        let mut raw_items: usize = 0;
+        let mut saw_non_default = false;
+
+        for v in raw_fp {
+            let item = match v {
+                JsonValue::String(s) if !s.is_empty() => s.as_str(),
+                JsonValue::Number(_) | JsonValue::Bool(_) => "",
+                _ => continue,
+            };
+            let owned_scalar;
+            let item_str = if item.is_empty() {
+                owned_scalar = match v {
+                    JsonValue::Number(n) => n.to_string(),
+                    JsonValue::Bool(b) => b.to_string(),
+                    _ => unreachable!(),
+                };
+                owned_scalar.as_str()
+            } else {
+                item
+            };
+
+            raw_items += 1;
+            if item_str == "{{ default }}" {
+                let (parts, bytes) = default_cache.get_or_insert_with(|| {
+                    let parts = default_fp();
+                    let bytes = parts.iter().map(String::len).sum();
+                    (parts, bytes)
+                });
+                let next_parts = total_parts.checked_add(parts.len()).ok_or_else(|| EnvelopeError::Malformed("fingerprint exceeds maximum size".into()))?;
+                let next_bytes = total_bytes.checked_add(*bytes).ok_or_else(|| EnvelopeError::Malformed("fingerprint exceeds maximum size".into()))?;
+                if next_parts > MAX_FINGERPRINT_PARTS || next_bytes > MAX_FINGERPRINT_BYTES {
+                    return Err(EnvelopeError::Malformed("fingerprint exceeds maximum size".into()));
                 }
+                total_parts = next_parts;
+                total_bytes = next_bytes;
+                resolved.extend(parts.iter().cloned());
+            } else {
+                saw_non_default = true;
+                let next_parts = total_parts.checked_add(1).ok_or_else(|| EnvelopeError::Malformed("fingerprint exceeds maximum size".into()))?;
+                let next_bytes = total_bytes.checked_add(item_str.len()).ok_or_else(|| EnvelopeError::Malformed("fingerprint exceeds maximum size".into()))?;
+                if next_parts > MAX_FINGERPRINT_PARTS || next_bytes > MAX_FINGERPRINT_BYTES {
+                    return Err(EnvelopeError::Malformed("fingerprint exceeds maximum size".into()));
+                }
+                total_parts = next_parts;
+                total_bytes = next_bytes;
+                resolved.push(item_str.to_string());
             }
-            let source = if only_default { "default" } else { "custom" };
-            return (resolved, source);
+        }
+
+        if raw_items > 0 {
+            let source = if raw_items == 1 && !saw_non_default { "default" } else { "custom" };
+            return Ok((resolved, source));
         }
     }
 
-    (default_fp(), "default")
+    Ok((default_fp(), "default"))
 }
 
 /// Deterministic 32-char lowercase hex group hash (passes `mapper::is_group_hash`).
@@ -501,12 +563,104 @@ fn tag_str(tags: &JsonMap<String, JsonValue>, key: &str) -> Option<String> {
 
 fn extract_user_ref(user: Option<&JsonValue>) -> Option<String> {
     let obj = user?.as_object()?;
-    for key in ["id", "email", "username", "ip_address"] {
+    // Never fall back to `ip_address`: `user_ref` is returned to read tokens
+    // without the `security` scope.
+    for key in ["id", "email", "username"] {
         if let Some(v) = scalar_to_string(obj.get(key)) {
             return Some(v);
         }
     }
     None
+}
+
+fn sanitize_user(user: &JsonMap<String, JsonValue>) -> Option<JsonMap<String, JsonValue>> {
+    let mut out = JsonMap::new();
+    for (k, v) in user {
+        // Omit client IP fields so unprivileged readers never see them in `context`.
+        if k.eq_ignore_ascii_case("ip_address") || k.eq_ignore_ascii_case("ip") {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Strip embedded `userinfo@`, `?query`, and `#fragment` from a request URL so
+/// URL-borne credentials or tokens are never persisted in exception context.
+fn sanitize_url(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    if let Some(idx) = without_query.find("://") {
+        let scheme_end = idx + 3;
+        let rest = &without_query[scheme_end..];
+        let (authority, path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{}{host}{path}", &without_query[..scheme_end]);
+        }
+    }
+    without_query.to_string()
+}
+
+/// Keep only safe diagnostic request fields (`method`, sanitized `url`, and an
+/// allowlist of non-credential, non-client-identifying headers). Credentials
+/// (`cookies`, `Cookie`, `Authorization`, `data`, `env`, `query_string`, etc.)
+/// are never persisted. `User-Agent`, if present, is returned separately so it
+/// can be stored under `context.browser.user_agent`, where Railwatch's
+/// `security` scope filter strips it for unprivileged tokens.
+fn sanitize_request(req: &JsonMap<String, JsonValue>) -> (Option<JsonMap<String, JsonValue>>, Option<String>) {
+    let mut out = JsonMap::new();
+    if let Some(method) = non_blank_str(req.get("method")) {
+        out.insert("method".into(), JsonValue::String(method));
+    }
+    if let Some(url) = non_blank_str(req.get("url")) {
+        let clean = sanitize_url(&url);
+        if !clean.is_empty() {
+            out.insert("url".into(), JsonValue::String(clean));
+        }
+    }
+
+    let mut safe_headers = JsonMap::new();
+    let mut user_agent: Option<String> = None;
+    let mut visit_header = |k: &str, v: &JsonValue| {
+        let Some(val) = scalar_to_string(Some(v)) else { return };
+        if k.eq_ignore_ascii_case("user-agent") {
+            if user_agent.is_none() {
+                user_agent = Some(truncate_chars(&val, MAX_USER_AGENT_BYTES));
+            }
+            return;
+        }
+        if SAFE_REQUEST_HEADERS.iter().any(|allowed| k.eq_ignore_ascii_case(allowed)) {
+            safe_headers.insert(k.to_string(), JsonValue::String(val));
+        }
+    };
+
+    match req.get("headers") {
+        Some(JsonValue::Object(obj)) => {
+            for (k, v) in obj {
+                visit_header(k, v);
+            }
+        }
+        Some(JsonValue::Array(pairs)) => {
+            for pair in pairs {
+                if let Some(arr) = pair.as_array()
+                    && arr.len() >= 2
+                    && let Some(k) = arr[0].as_str()
+                {
+                    visit_header(k, &arr[1]);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if !safe_headers.is_empty() {
+        out.insert("headers".into(), JsonValue::Object(safe_headers));
+    }
+
+    ((!out.is_empty()).then_some(out), user_agent)
 }
 
 fn build_context_json(event: &JsonMap<String, JsonValue>, tags: &JsonMap<String, JsonValue>, event_id: Option<&str>) -> Option<String> {
@@ -520,14 +674,20 @@ fn build_context_json(event: &JsonMap<String, JsonValue>, tags: &JsonMap<String,
         ctx.insert("extra".into(), JsonValue::Object(extra.clone()));
     }
     if let Some(user) = event.get("user").and_then(JsonValue::as_object)
-        && !user.is_empty()
+        && let Some(clean_user) = sanitize_user(user)
     {
-        ctx.insert("user".into(), JsonValue::Object(user.clone()));
+        ctx.insert("user".into(), JsonValue::Object(clean_user));
     }
-    if let Some(req) = event.get("request").and_then(JsonValue::as_object)
-        && !req.is_empty()
-    {
-        ctx.insert("request".into(), JsonValue::Object(req.clone()));
+    if let Some(req) = event.get("request").and_then(JsonValue::as_object) {
+        let (clean_req, user_agent) = sanitize_request(req);
+        if let Some(clean_req) = clean_req {
+            ctx.insert("request".into(), JsonValue::Object(clean_req));
+        }
+        if let Some(ua) = user_agent {
+            let mut browser = JsonMap::new();
+            browser.insert("user_agent".into(), JsonValue::String(ua));
+            ctx.insert("browser".into(), JsonValue::Object(browser));
+        }
     }
     if let Some(contexts) = event.get("contexts").and_then(JsonValue::as_object)
         && !contexts.is_empty()
@@ -808,6 +968,8 @@ mod tests {
         let Value::Str(ctx_bytes) = rec.get("context") else { panic!("context string") };
         let ctx: JsonValue = serde_json::from_slice(ctx_bytes).unwrap();
         assert_eq!(ctx["request"]["url"], "https://app.example.com/cart");
+        assert!(ctx["request"].get("headers").is_none(), "User-Agent is moved out of request.headers");
+        assert_eq!(ctx["browser"]["user_agent"], "Mozilla/5.0");
         assert_eq!(ctx["tags"]["tenant"], "beta-org");
     }
 
@@ -880,5 +1042,156 @@ mod tests {
         assert_eq!(rec.get("class"), &Value::from("WebhookDeliveryError"));
         assert_eq!(rec.get("cause").get("class"), &Value::from("HttpConnectError"));
         assert_eq!(rec.get("cause").get("cause").get("class"), &Value::from("DnsError"));
+    }
+
+    #[test]
+    fn event_id_matches_stored_record_and_rejects_mismatches() {
+        // Header and payload disagree -> rejected.
+        let mismatch = concat!(
+            r#"{"event_id":"11111111111111111111111111111111"}"#,
+            "\n",
+            r#"{"type":"event"}"#,
+            "\n",
+            r#"{"event_id":"22222222222222222222222222222222","message":"boom"}"#,
+            "\n"
+        );
+        assert!(matches!(parse_bytes(mismatch.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+
+        // Invalid event_id (whitespace / too long) -> rejected.
+        let invalid_hdr = "{\"event_id\":\"bad id with spaces\"}\n{\"type\":\"event\"}\n{\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(invalid_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+        let invalid_payload = "{}\n{\"type\":\"event\"}\n{\"event_id\":\"bad id\",\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(invalid_payload.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+
+        // Neither header nor payload carries event_id -> generated once and stored on record.
+        let missing_id = "{}\n{\"type\":\"event\"}\n{\"message\":\"no id\"}\n";
+        let parsed = parse_bytes(missing_id.as_bytes(), false, NOW).unwrap();
+        let id = parsed.event_id.as_deref().expect("generated event_id");
+        assert_eq!(id.len(), 32);
+        let rec = &parsed.records[0];
+        mapper::validate_record(rec).unwrap();
+        assert_eq!(rec.get("execution_id"), &Value::from(id));
+        let Value::Str(ctx_bytes) = rec.get("context") else { panic!("context") };
+        let ctx: JsonValue = serde_json::from_slice(ctx_bytes).unwrap();
+        assert_eq!(ctx["event_id"], id);
+
+        // Session-only envelope with header event_id produces no records and no response event_id.
+        let session_only = "{\"event_id\":\"11111111111111111111111111111111\"}\n{\"type\":\"session\"}\n{\"sid\":\"s1\"}\n";
+        let parsed = parse_bytes(session_only.as_bytes(), false, NOW).unwrap();
+        assert!(parsed.records.is_empty());
+        assert_eq!(parsed.event_id, None);
+    }
+
+    #[test]
+    fn bounds_fingerprint_expansion_while_preserving_normal_fingerprints() {
+        // Single {{ default }} stays "default" and unchanged.
+        let single_default = serde_json::json!({
+            "event_id": "11111111111111111111111111111111",
+            "fingerprint": ["{{ default }}"],
+            "exception": {"values": [{"type": "Err", "value": "msg", "stacktrace": {"frames": [{"filename": "src/a.rs", "lineno": 10, "function": "run", "in_app": true}]}}]}
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{single_default}\n");
+        let parsed = parse_bytes(raw.as_bytes(), false, NOW).unwrap();
+        assert_eq!(parsed.records[0].get("fingerprint_source"), &Value::from("default"));
+        assert_eq!(parsed.records[0].get("fingerprint"), &Value::Array(vec![Value::from("Err"), Value::from("src/a.rs"), Value::from("run")]));
+
+        // Single {{ default }} plus custom tag stays "custom".
+        let custom_with_default = serde_json::json!({
+            "event_id": "22222222222222222222222222222222",
+            "fingerprint": ["{{ default }}", "checkout"],
+            "exception": {"values": [{"type": "Err", "value": "msg", "stacktrace": {"frames": [{"filename": "src/a.rs", "lineno": 10, "function": "run", "in_app": true}]}}]}
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{custom_with_default}\n");
+        let parsed = parse_bytes(raw.as_bytes(), false, NOW).unwrap();
+        assert_eq!(parsed.records[0].get("fingerprint_source"), &Value::from("custom"));
+        assert_eq!(
+            parsed.records[0].get("fingerprint"),
+            &Value::Array(vec![Value::from("Err"), Value::from("src/a.rs"), Value::from("run"), Value::from("checkout")])
+        );
+
+        // Repeated {{ default }} exceeding part budget is rejected.
+        let many_parts = serde_json::json!({
+            "event_id": "33333333333333333333333333333333",
+            "fingerprint": vec!["{{ default }}"; 30],
+            "exception": {"values": [{"type": "Err", "value": "msg", "stacktrace": {"frames": [{"filename": "src/a.rs", "lineno": 10, "function": "run", "in_app": true}]}}]}
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{many_parts}\n");
+        assert!(matches!(parse_bytes(raw.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+
+        // Repeated {{ default }} exceeding byte budget with long file path is rejected.
+        let long_file = format!("src/{}.rs", "a".repeat(1024));
+        let many_bytes = serde_json::json!({
+            "event_id": "44444444444444444444444444444444",
+            "fingerprint": vec!["{{ default }}"; 20],
+            "exception": {"values": [{"type": "Err", "value": "msg", "stacktrace": {"frames": [{"filename": long_file, "lineno": 10, "function": "run", "in_app": true}]}}]}
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{many_bytes}\n");
+        assert!(matches!(parse_bytes(raw.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+    }
+
+    #[test]
+    fn omits_client_ip_and_scrubs_request_credentials_and_gates_user_agent() {
+        // IP-only user never becomes user_ref and is omitted from context.user.
+        let ip_only = serde_json::json!({
+            "event_id": "55555555555555555555555555555555",
+            "user": { "ip_address": "203.0.113.42" },
+            "message": "ip only"
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{ip_only}\n");
+        let parsed = parse_bytes(raw.as_bytes(), false, NOW).unwrap();
+        let rec = &parsed.records[0];
+        assert_eq!(rec.get("user"), &Value::Nil);
+        let Value::Str(ctx_bytes) = rec.get("context") else { panic!("context") };
+        let ctx: JsonValue = serde_json::from_slice(ctx_bytes).unwrap();
+        assert!(ctx.get("user").is_none(), "ip-only user must not be persisted: {ctx}");
+        assert!(!ctx.to_string().contains("203.0.113.42"));
+
+        // Explicit user ID maps to user_ref while ip_address is stripped; request
+        // credentials are dropped and User-Agent moves under browser.user_agent.
+        let full = serde_json::json!({
+            "event_id": "66666666666666666666666666666666",
+            "user": { "id": "usr_9", "email": "dev@example.test", "ip_address": "198.51.100.9" },
+            "request": {
+                "method": "POST",
+                "url": "https://alice:hunter2@api.example.test/v1/checkout?api_key=secret#frag",
+                "query_string": "api_key=secret",
+                "cookies": "session=supersecret",
+                "data": { "password": "pw" },
+                "env": { "REMOTE_ADDR": "198.51.100.9" },
+                "headers": {
+                    "Cookie": "session=supersecret",
+                    "Authorization": "Bearer topsecret",
+                    "X-Api-Key": "secret-key",
+                    "X-Forwarded-For": "198.51.100.9",
+                    "User-Agent": "Mozilla/5.0 (PrivateUA)",
+                    "Content-Type": "application/json",
+                    "X-Request-Id": "req-123"
+                }
+            },
+            "message": "request failure"
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{full}\n");
+        let parsed = parse_bytes(raw.as_bytes(), false, NOW).unwrap();
+        let rec = &parsed.records[0];
+        assert_eq!(rec.get("user"), &Value::from("usr_9"));
+
+        let Value::Str(ctx_bytes) = rec.get("context") else { panic!("context") };
+        let ctx_text = std::str::from_utf8(ctx_bytes).unwrap();
+        for forbidden in ["198.51.100.9", "hunter2", "supersecret", "topsecret", "secret-key", "api_key", "password", "REMOTE_ADDR"] {
+            assert!(!ctx_text.contains(forbidden), "sensitive value {forbidden:?} leaked into stored context: {ctx_text}");
+        }
+
+        let mut ctx: JsonValue = serde_json::from_str(ctx_text).unwrap();
+        assert_eq!(ctx["user"], serde_json::json!({"id": "usr_9", "email": "dev@example.test"}));
+        assert_eq!(ctx["request"]["method"], "POST");
+        assert_eq!(ctx["request"]["url"], "https://api.example.test/v1/checkout");
+        assert_eq!(ctx["request"]["headers"], serde_json::json!({"Content-Type": "application/json", "X-Request-Id": "req-123"}));
+        assert_eq!(ctx["browser"]["user_agent"], "Mozilla/5.0 (PrivateUA)");
+
+        // Unprivileged readers strip browser.user_agent via Railwatch's security filter.
+        crate::web::strip_personal_context(&mut ctx);
+        assert!(!ctx.to_string().contains("PrivateUA"), "unprivileged context must strip User-Agent: {ctx}");
+        assert_eq!(ctx["request"]["method"], "POST");
+        assert_eq!(ctx["request"]["url"], "https://api.example.test/v1/checkout");
     }
 }
