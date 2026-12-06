@@ -370,6 +370,25 @@ fn cors_preflight_auth_errors_size_limits_and_malformed_envelopes() {
     assert_eq!(generated_id.len(), 32);
     assert!(s.has_execution_id(&generated_id), "response id must match stored execution_id");
 
+    // Out-of-retention event is dropped by batch::map_all; handler must NOT return
+    // HTTP 200 with the dropped event's ID, while still recording the rejection in ingest_batches.
+    let before_old = s.exception_count();
+    let old_id = "88888888888888888888888888888888";
+    let old_body = format!(
+        "{{\"event_id\":\"{old_id}\"}}\n{{\"type\":\"event\"}}\n{}\n",
+        json!({"event_id": old_id, "timestamp": now() - 60.0 * 86_400.0, "message": "ancient event"})
+    );
+    let (status, _, resp) =
+        request(s.addr, "POST", "/api/1/envelope/", &[("X-Sentry-Auth", format!("Sentry sentry_key={}", s.sentry_token))], old_body.as_bytes());
+    assert_eq!(status, 422, "dropped out-of-retention event must not answer 200");
+    let err: Value = serde_json::from_slice(&resp).unwrap();
+    assert!(err.get("id").is_none(), "must not return dropped event id: {err}");
+    assert!(err["error"].as_str().unwrap_or("").contains("out of range"), "{err}");
+    assert_eq!(s.exception_count(), before_old);
+    assert!(!s.has_execution_id(old_id));
+    let rejected_batches: i64 = s.tenant().query_row("SELECT COALESCE(SUM(rejected), 0) FROM ingest_batches", [], |r| r.get(0)).unwrap();
+    assert!(rejected_batches >= 1, "ingest_batches still records the rejection");
+
     // Paused environment answers 200 and stores nothing (verified via before/after row count & event ID absence).
     s.control.conn().execute("UPDATE environments SET paused_at = '2026-01-01 00:00:00' WHERE id = ?", [s.env_id]).unwrap();
     let before_paused = s.exception_count();

@@ -347,10 +347,12 @@ impl Control {
     /// identified by slug. Returns `None` if no environment has that slug.
     pub fn rotate_sentry_token_by_slug(&self, slug: &str) -> rusqlite::Result<Option<String>> {
         self.with(|c| {
-            let Some(id): Option<i64> = c.query_row("SELECT id FROM environments WHERE slug = ?", [slug], |r| r.get(0)).optional()? else {
-                return Ok(None);
-            };
-            rotate_sentry_token(c, id).map(Some)
+            let token = new_sentry_token();
+            let updated = c.execute(
+                "UPDATE environments SET sentry_token_digest = ?, sentry_token_prefix = ?, updated_at = ? WHERE slug = ?",
+                params![digest(&token), &token[..12], now_db(), slug],
+            )?;
+            Ok((updated > 0).then_some(token))
         })
     }
 
@@ -732,12 +734,16 @@ pub fn rotate_token(tx: &Connection, environment_id: i64) -> rusqlite::Result<St
 }
 
 /// Mint or rotate an environment's dedicated Sentry envelope DSN key (`rws_...`).
+/// Fails with `QueryReturnedNoRows` if no environment has `environment_id`.
 pub fn rotate_sentry_token(tx: &Connection, environment_id: i64) -> rusqlite::Result<String> {
     let token = new_sentry_token();
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE environments SET sentry_token_digest = ?, sentry_token_prefix = ?, updated_at = ? WHERE id = ?",
         params![digest(&token), &token[..12], now_db(), environment_id],
     )?;
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(token)
 }
 
@@ -1674,6 +1680,27 @@ mod tests {
         c.with(|x| x.execute("UPDATE memberships SET role = 'member' WHERE user_id = ?", [admin])).unwrap();
         let found = c.with(|x| find_invitation_by_token(x, &inv.token)).unwrap().unwrap();
         assert_eq!(c.tx(|tx| accept_invitation(tx, &found, &alt, &inv.token)).unwrap(), Err(AcceptError::Unavailable), "the inviter is no longer an admin");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rotate_sentry_token_fails_when_environment_is_missing() {
+        let (dir, c) = temp();
+        assert!(matches!(c.rotate_sentry_token(999_999), Err(rusqlite::Error::QueryReturnedNoRows)));
+        assert_eq!(c.rotate_sentry_token_by_slug("does-not-exist").unwrap(), None);
+
+        let native = new_token();
+        let env = c.create("sentry-rot", &digest(&native), 30).unwrap();
+        let key = c.rotate_sentry_token_by_slug(&env.slug).unwrap().expect("rotated key");
+        assert!(key.starts_with("rws_"));
+        assert_eq!(c.authenticate_sentry(&key).unwrap().map(|e| e.id), Some(env.id));
+        assert_eq!(c.authenticate(&key).unwrap().map(|e| e.id), None);
+        assert_eq!(c.authenticate_sentry(&native).unwrap().map(|e| e.id), None);
+
+        // Once the environment is deleted, both ID and slug rotations report missing.
+        c.with(|x| x.execute("DELETE FROM environments WHERE id = ?", [env.id])).unwrap();
+        assert!(matches!(c.rotate_sentry_token(env.id), Err(rusqlite::Error::QueryReturnedNoRows)));
+        assert_eq!(c.rotate_sentry_token_by_slug(&env.slug).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

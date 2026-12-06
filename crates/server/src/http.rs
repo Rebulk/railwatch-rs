@@ -1098,10 +1098,16 @@ async fn sentry_envelope_ingest(state: &Arc<AppState>, env: Environment, headers
         Err(_) => return internal_error(),
     };
     let (event_id, prepared) = parsed;
-    if let Some(prepared) = prepared
-        && let Err(e) = write(state, &env, prepared).await
-    {
-        return write_error(&env, e);
+    if let Some(prepared) = prepared {
+        let rejections = prepared.rejections.clone();
+        match write(state, &env, prepared).await {
+            Ok(w) if w.accepted == 0 => {
+                let reason = rejections.first().map(|r| r.reason.as_str()).unwrap_or("event rejected");
+                return json(StatusCode::UNPROCESSABLE_ENTITY, rhash! {"error" => reason});
+            }
+            Ok(_) => {}
+            Err(e) => return write_error(&env, e),
+        }
     }
     json(StatusCode::OK, rhash! {"id" => event_id})
 }

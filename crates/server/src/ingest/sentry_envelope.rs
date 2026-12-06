@@ -157,12 +157,7 @@ pub fn parse_bytes(raw: &[u8], gzip: bool, received_at_secs: f64) -> Result<Pars
             let Some(event_obj) = event_val.as_object() else {
                 return Err(EnvelopeError::Malformed("event payload must be a JSON object".into()));
             };
-            let payload_event_id = non_blank_str(event_obj.get("event_id"));
-            if let Some(ref id) = payload_event_id
-                && !is_valid_identifier(id)
-            {
-                return Err(EnvelopeError::Malformed("invalid event_id".into()));
-            }
+            let payload_event_id = parse_event_id(event_obj, "invalid event_id")?;
             if let (Some(h), Some(p)) = (header.event_id.as_deref(), payload_event_id.as_deref())
                 && h != p
             {
@@ -207,13 +202,18 @@ fn consume_optional_newline(body: &[u8], pos: usize) -> usize {
     }
 }
 
-fn parse_envelope_header(obj: &JsonMap<String, JsonValue>) -> Result<EnvelopeHeader, EnvelopeError> {
-    let event_id = non_blank_str(obj.get("event_id"));
-    if let Some(ref id) = event_id
-        && !is_valid_identifier(id)
-    {
-        return Err(EnvelopeError::Malformed("invalid envelope header event_id".into()));
+/// Parse an optional `event_id` field, distinguishing absent/`null` from a
+/// supplied invalid type or blank/non-identifier value.
+fn parse_event_id(obj: &JsonMap<String, JsonValue>, err_msg: &str) -> Result<Option<String>, EnvelopeError> {
+    match obj.get("event_id") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) if is_valid_identifier(s) => Ok(Some(s.clone())),
+        _ => Err(EnvelopeError::Malformed(err_msg.into())),
     }
+}
+
+fn parse_envelope_header(obj: &JsonMap<String, JsonValue>) -> Result<EnvelopeHeader, EnvelopeError> {
+    let event_id = parse_event_id(obj, "invalid envelope header event_id")?;
     let sent_at = obj.get("sent_at").and_then(parse_timestamp);
     let sdk = obj.get("sdk").and_then(format_sdk);
     let trace_id = obj.get("trace").and_then(|t| non_blank_str(t.get("trace_id")));
@@ -727,7 +727,12 @@ fn build_context_json(event: &JsonMap<String, JsonValue>, tags: &JsonMap<String,
         }
     }
     if serialized.len() > CONTEXT_SOFT_LIMIT {
-        return Some(r#"{"truncated":true}"#.into());
+        let mut minimal = JsonMap::new();
+        minimal.insert("truncated".into(), JsonValue::Bool(true));
+        if let Some(id) = event_id {
+            minimal.insert("event_id".into(), JsonValue::String(id.to_string()));
+        }
+        return serde_json::to_string(&minimal).ok();
     }
     Some(serialized)
 }
@@ -1057,11 +1062,41 @@ mod tests {
         );
         assert!(matches!(parse_bytes(mismatch.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
 
-        // Invalid event_id (whitespace / too long) -> rejected.
+        // Invalid event_id (whitespace, empty, non-string, or too long) -> rejected
+        // rather than silently falling back to header/generated IDs.
         let invalid_hdr = "{\"event_id\":\"bad id with spaces\"}\n{\"type\":\"event\"}\n{\"message\":\"boom\"}\n";
         assert!(matches!(parse_bytes(invalid_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+        let numeric_hdr = "{\"event_id\":42}\n{\"type\":\"event\"}\n{\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(numeric_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+        let blank_hdr = "{\"event_id\":\"   \"}\n{\"type\":\"event\"}\n{\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(blank_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
         let invalid_payload = "{}\n{\"type\":\"event\"}\n{\"event_id\":\"bad id\",\"message\":\"boom\"}\n";
         assert!(matches!(parse_bytes(invalid_payload.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+        let numeric_payload_with_valid_hdr =
+            "{\"event_id\":\"11111111111111111111111111111111\"}\n{\"type\":\"event\"}\n{\"event_id\":42,\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(numeric_payload_with_valid_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+        let empty_payload_with_valid_hdr =
+            "{\"event_id\":\"11111111111111111111111111111111\"}\n{\"type\":\"event\"}\n{\"event_id\":\"\",\"message\":\"boom\"}\n";
+        assert!(matches!(parse_bytes(empty_payload_with_valid_hdr.as_bytes(), false, NOW), Err(EnvelopeError::Malformed(_))));
+
+        // Explicit null is treated as absent and falls back to header ID.
+        let null_payload_with_valid_hdr =
+            "{\"event_id\":\"11111111111111111111111111111111\"}\n{\"type\":\"event\"}\n{\"event_id\":null,\"message\":\"boom\"}\n";
+        let parsed_null = parse_bytes(null_payload_with_valid_hdr.as_bytes(), false, NOW).unwrap();
+        assert_eq!(parsed_null.event_id.as_deref(), Some("11111111111111111111111111111111"));
+        assert_eq!(parsed_null.records[0].get("execution_id"), &Value::from("11111111111111111111111111111111"));
+
+        // Truncated context fallback still preserves event_id.
+        let huge_tag_event = serde_json::json!({
+            "event_id": "99999999999999999999999999999999",
+            "tags": { "blob": "x".repeat(62 * 1024) },
+            "message": "oversized tags"
+        });
+        let raw = format!("{{}}\n{{\"type\":\"event\"}}\n{huge_tag_event}\n");
+        let parsed_trunc = parse_bytes(raw.as_bytes(), false, NOW).unwrap();
+        let Value::Str(ctx_bytes) = parsed_trunc.records[0].get("context") else { panic!("context") };
+        let ctx: JsonValue = serde_json::from_slice(ctx_bytes).unwrap();
+        assert_eq!(ctx, serde_json::json!({"truncated": true, "event_id": "99999999999999999999999999999999"}));
 
         // Neither header nor payload carries event_id -> generated once and stored on record.
         let missing_id = "{}\n{\"type\":\"event\"}\n{\"message\":\"no id\"}\n";
