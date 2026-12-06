@@ -48,6 +48,7 @@ const USAGE: &str = "usage:
   railwatch env list
   railwatch env create <slug> [--retention-days N]
   railwatch env import <slug> <token_digest> [--retention-days N]
+  railwatch env sentry-token <slug>      mint or rotate a Sentry envelope DSN key for <slug>
   railwatch import-rails --primary <production.sqlite3> --telemetry-dir <dir>
                          [--ar-primary-key K]... [--ar-key-derivation-salt S]
   railwatch split <slug> | --all
@@ -279,6 +280,17 @@ fn main() -> ExitCode {
                     println!("imported {used}");
                     ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
+            }
+        }
+        ["env", "sentry-token", slug] => {
+            let cfg = config();
+            match open_control(&cfg).rotate_sentry_token_by_slug(slug) {
+                Ok(Some(token)) => {
+                    println!("{token}");
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => fail(format!("unknown environment {slug:?}")),
                 Err(e) => fail(e),
             }
         }

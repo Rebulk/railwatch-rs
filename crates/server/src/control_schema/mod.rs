@@ -43,6 +43,11 @@
 //! 9. `security_watcher`: Rust-only security incidents (security/), each
 //!    cascading from its environment: incidents, their signals and
 //!    transitions, the accounts seen signing up (7 days), daily digests.
+//! 10. `environment_sentry_token`: Rust-only `environments.sentry_token_digest`
+//!     and `sentry_token_prefix` (nullable). Dedicated envelope-only DSN key
+//!     (`rws_...`) for `POST /api/{project_id}/envelope/`, separate from the
+//!     native ingest token (`rw_...`) so browser-visible DSN keys never grant
+//!     deploy, Kamal, or source-map write access.
 
 pub mod issues;
 
@@ -69,6 +74,7 @@ pub const MIGRATIONS: &[(&str, Step)] = &[
     ("20261119000010_retired_environment_slugs", retired_environment_slugs),
     ("20261121000001_session_token", session_token),
     ("20261121000010_security_watcher", security_watcher),
+    ("20261206000001_environment_sentry_token", environment_sentry_token),
 ];
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<Vec<&'static str>> {
@@ -359,6 +365,14 @@ fn session_token(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE sessions ADD COLUMN token varchar")
 }
 
+fn environment_sentry_token(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE environments ADD COLUMN sentry_token_digest varchar;
+         ALTER TABLE environments ADD COLUMN sentry_token_prefix varchar(12);
+         CREATE UNIQUE INDEX index_environments_on_sentry_token_digest ON environments (sentry_token_digest);",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,7 +466,8 @@ mod tests {
                     "20261119000002_api_token_role_ceiling",
                     "20261119000010_retired_environment_slugs",
                     "20261121000001_session_token",
-                    "20261121000010_security_watcher"
+                    "20261121000010_security_watcher",
+                    "20261206000001_environment_sentry_token"
                 ]
             );
             let ceiling: Option<String> = c.query_row("SELECT role_ceiling FROM api_tokens LIMIT 1", [], |r| r.get(0)).optional().unwrap().flatten();

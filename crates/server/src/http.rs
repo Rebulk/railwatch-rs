@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
@@ -26,6 +26,7 @@ use crate::control::{Control, Environment};
 use crate::ingest::batch::{self, Meta};
 use crate::ingest::payload::{self, MAX_BYTES};
 use crate::ingest::receipt_headers::{self, ReceiptHeaders};
+use crate::ingest::sentry_envelope::{self, EnvelopeError};
 use crate::ingest::writer::WriteError;
 use crate::rate_limit::FixedWindow;
 use crate::rhash;
@@ -103,8 +104,24 @@ fn bad_request(message: impl Into<String>) -> Response {
     json(StatusCode::BAD_REQUEST, rhash! {"error" => message.into()})
 }
 
+fn is_sentry_envelope_path(path: &str) -> bool {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let Some(rest) = trimmed.strip_prefix("/api/") else {
+        return false;
+    };
+    let Some((project_id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    // `/api/v1/*` is reserved for Railwatch's REST API (`web::api::routes`).
+    tail == "envelope"
+        && !project_id.is_empty()
+        && project_id != "v1"
+        && project_id.len() <= 128
+        && project_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn ingest_path(path: &str) -> bool {
-    path == "/ingest" || path.starts_with("/ingest.") || path.starts_with("/ingest/")
+    path == "/ingest" || path.starts_with("/ingest.") || path.starts_with("/ingest/") || is_sentry_envelope_path(path)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -114,11 +131,16 @@ enum Action {
     Deploys,
     Kamal,
     Sourcemaps,
+    SentryEnvelope,
 }
 
 /// Rails' routes: `post "/"`, `get "ping"`, `post "deploys"`, `post "kamal"`,
-/// each also matching a trailing slash and a `.format` suffix.
+/// each also matching a trailing slash and a `.format` suffix, plus Sentry
+/// envelope ingest at `POST /api/{project_id}/envelope[/]`.
 fn route(method: &Method, path: &str) -> Option<Action> {
+    if is_sentry_envelope_path(path) {
+        return (*method == Method::POST).then_some(Action::SentryEnvelope);
+    }
     let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
     let (base, _format) = match path.rsplit_once('.') {
         Some((b, f)) if !f.contains('/') && !f.is_empty() => (b, Some(f)),
@@ -136,7 +158,77 @@ fn route(method: &Method, path: &str) -> Option<Action> {
     }
 }
 
+fn with_sentry_cors(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("Retry-After"));
+    r
+}
+
+fn sentry_preflight() -> Response {
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    let h = r.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("POST, OPTIONS"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, Content-Encoding, Authorization, X-Sentry-Auth, Sentry-Trace, Baggage, X-Requested-With"),
+    );
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    r
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .map(|v| v.as_bytes())
+        .and_then(|v| v.strip_prefix(b"Bearer "))
+        .filter(|t| !t.is_empty() && !t.iter().any(|b| b.is_ascii_whitespace()))
+        .and_then(|t| std::str::from_utf8(t).ok())
+        .map(str::to_string)
+}
+
+fn sentry_header_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-sentry-auth")?.to_str().ok()?.trim();
+    // Strip optional case-insensitive `Sentry ` scheme prefix.
+    let params = match raw.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sentry") => rest.trim(),
+        _ => raw,
+    };
+    for part in params.split(',') {
+        let Some((k, v)) = part.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("sentry_key") {
+            let v = v.trim();
+            let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+            if !v.is_empty() && !v.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sentry_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+        if k == "sentry_key" && !v.is_empty() && !v.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+fn sentry_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    sentry_header_token(headers).or_else(|| bearer_token(headers)).or_else(|| sentry_query_token(query))
+}
+
 async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let is_sentry = is_sentry_envelope_path(req.uri().path());
+    let resp = dispatch_inner(state, req, is_sentry).await;
+    if is_sentry { with_sentry_cors(resp) } else { resp }
+}
+
+async fn dispatch_inner(state: Arc<AppState>, req: Request, is_sentry: bool) -> Response {
     let path = req.uri().path().to_string();
     if path == "/up" && matches!(*req.method(), Method::GET | Method::HEAD) {
         // Healthy only if the control database answers (one small read),
@@ -172,6 +264,11 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response 
         return rate_limited();
     }
 
+    // Browser Sentry SDKs send an unauthenticated CORS preflight before POSTing.
+    if is_sentry && *req.method() == Method::OPTIONS {
+        return sentry_preflight();
+    }
+
     let Some(action) = route(req.method(), &path) else {
         state.ip_limit.exceeded(&ip);
         return StatusCode::NOT_FOUND.into_response();
@@ -181,22 +278,31 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response 
     let headers = parts.headers;
 
     // authenticate_environment!
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .map(|v| v.as_bytes())
-        .and_then(|v| v.strip_prefix(b"Bearer "))
-        .filter(|t| !t.is_empty() && !t.iter().any(|b| b.is_ascii_whitespace()))
-        .and_then(|t| std::str::from_utf8(t).ok());
-    let env = match token {
-        None => None,
-        Some(t) => {
-            let control = state.control.clone();
-            let t = t.to_string();
-            match tokio::task::spawn_blocking(move || control.authenticate(&t)).await {
-                Ok(Ok(env)) => env,
-                _ => return internal_error(),
+    // Sentry envelopes authenticate exclusively against the dedicated
+    // envelope-only DSN key (`sentry_token_digest`), never the native
+    // write-all ingest token (`token_digest`) that also authorizes deploys
+    // and source maps.
+    let env = match action {
+        Action::SentryEnvelope => match sentry_token(&headers, parts.uri.query()) {
+            None => None,
+            Some(t) => {
+                let control = state.control.clone();
+                match tokio::task::spawn_blocking(move || control.authenticate_sentry(&t)).await {
+                    Ok(Ok(env)) => env,
+                    _ => return internal_error(),
+                }
             }
-        }
+        },
+        _ => match bearer_token(&headers) {
+            None => None,
+            Some(t) => {
+                let control = state.control.clone();
+                match tokio::task::spawn_blocking(move || control.authenticate(&t)).await {
+                    Ok(Ok(env)) => env,
+                    _ => return internal_error(),
+                }
+            }
+        },
     };
     let Some(env) = env else {
         state.ip_limit.exceeded(&ip);
@@ -226,6 +332,7 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response 
         Action::Deploys => deploys(&state, env, &headers, &raw).await,
         Action::Kamal => kamal(&state, env, &headers, &raw).await,
         Action::Sourcemaps => sourcemaps(&state, env, &headers, raw).await,
+        Action::SentryEnvelope => sentry_envelope_ingest(&state, env, &headers, raw, declared).await,
     }
 }
 
@@ -951,6 +1058,60 @@ async fn sourcemaps(state: &Arc<AppState>, env: Environment, headers: &HeaderMap
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sentry Envelope ingest (POST /api/{project_id}/envelope/)
+
+async fn sentry_envelope_ingest(state: &Arc<AppState>, env: Environment, headers: &HeaderMap, raw: Bytes, declared: Option<u64>) -> Response {
+    if env.paused {
+        return json(StatusCode::OK, rhash! {"id" => Value::Nil, "reason" => "paused"});
+    }
+    if env.quota_exhausted(&current_month()) {
+        return json(StatusCode::PAYMENT_REQUIRED, rhash! {"error" => "quota"});
+    }
+    let gzip = payload::gzip(headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()));
+    let received_at_micros = crate::time::now_micros();
+    let received_at_secs = received_at_micros as f64 / 1e6;
+    let floor = env.ingest_floor(received_at_secs);
+    let byte_count = declared.unwrap_or(raw.len() as u64) as i64;
+    let permit = state.cpu.clone().acquire_owned().await.expect("cpu semaphore closed");
+    let parsed = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let envelope = sentry_envelope::parse_bytes(&raw, gzip, received_at_secs)?;
+        if envelope.records.is_empty() {
+            return Ok::<_, EnvelopeError>((String::new(), None));
+        }
+        let event_id = envelope.event_id.unwrap_or_default();
+        let meta = Meta {
+            dropped_by_client: Value::Int(0),
+            backpressure_factor: 1.0,
+            bytes: Value::Int(byte_count),
+            gem_version: envelope.sdk.map(String::into_bytes),
+            received_at_micros,
+        };
+        Ok((event_id, Some(batch::map_all(envelope.records, floor, meta, None))))
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(EnvelopeError::TooLarge(_))) => return too_large(),
+        Ok(Err(EnvelopeError::Malformed(m))) => return bad_request(m),
+        Err(_) => return internal_error(),
+    };
+    let (event_id, prepared) = parsed;
+    if let Some(prepared) = prepared {
+        let rejections = prepared.rejections.clone();
+        match write(state, &env, prepared).await {
+            Ok(w) if w.accepted == 0 => {
+                let reason = rejections.first().map(|r| r.reason.as_str()).unwrap_or("event rejected");
+                return json(StatusCode::UNPROCESSABLE_ENTITY, rhash! {"error" => reason});
+            }
+            Ok(_) => {}
+            Err(e) => return write_error(&env, e),
+        }
+    }
+    json(StatusCode::OK, rhash! {"id" => event_id})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,6 +1191,35 @@ mod tests {
         assert!(route(&Method::POST, "/ingest/ping").is_none());
         assert!(route(&Method::POST, "/ingest/deploys/") == Some(Action::Deploys));
         assert!(route(&Method::POST, "/ingest/nope").is_none());
+        assert!(route(&Method::POST, "/api/1/envelope") == Some(Action::SentryEnvelope));
+        assert!(route(&Method::POST, "/api/1/envelope/") == Some(Action::SentryEnvelope));
+        assert!(route(&Method::POST, "/api/my-app_prod/envelope/") == Some(Action::SentryEnvelope));
+        assert!(route(&Method::POST, "/api/v1/envelope").is_none());
+        assert!(route(&Method::POST, "/api/v1/envelope/").is_none());
+        assert!(!is_sentry_envelope_path("/api/v1/envelope/"));
+        assert!(route(&Method::GET, "/api/1/envelope/").is_none());
+        assert!(route(&Method::POST, "/api//envelope/").is_none());
+        assert!(route(&Method::POST, "/api/1/store/").is_none());
+    }
+
+    #[test]
+    fn extracts_sentry_tokens_from_header_bearer_and_query() {
+        let mut h = HeaderMap::new();
+        h.insert("x-sentry-auth", HeaderValue::from_static("Sentry sentry_version=7, sentry_client=sentry.rust/0.34, sentry_key=rw_from_header"));
+        assert_eq!(sentry_token(&h, Some("sentry_key=rw_from_query")).as_deref(), Some("rw_from_header"));
+
+        let mut h_quoted = HeaderMap::new();
+        h_quoted.insert("x-sentry-auth", HeaderValue::from_static("sentry sentry_key=\"rw_quoted\""));
+        assert_eq!(sentry_token(&h_quoted, None).as_deref(), Some("rw_quoted"));
+
+        let mut h_bearer = HeaderMap::new();
+        h_bearer.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer rw_from_bearer"));
+        assert_eq!(sentry_token(&h_bearer, Some("sentry_key=rw_from_query")).as_deref(), Some("rw_from_bearer"));
+
+        let empty = HeaderMap::new();
+        assert_eq!(sentry_token(&empty, Some("sentry_version=7&sentry_key=rw_from_query")).as_deref(), Some("rw_from_query"));
+        assert_eq!(sentry_token(&empty, Some("sentry_key=")), None);
+        assert_eq!(sentry_token(&empty, None), None);
     }
 
     #[test]

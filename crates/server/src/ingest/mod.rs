@@ -8,4 +8,5 @@ pub mod bounded_gzip;
 pub mod mapper;
 pub mod payload;
 pub mod receipt_headers;
+pub mod sentry_envelope;
 pub mod writer;
