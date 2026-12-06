@@ -590,8 +590,14 @@ fn sanitize_user(user: &JsonMap<String, JsonValue>) -> Option<JsonMap<String, Js
 fn sanitize_url(raw: &str) -> String {
     let without_frag = raw.split('#').next().unwrap_or(raw);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    if let Some(idx) = without_query.find("://") {
-        let scheme_end = idx + 3;
+    let prefix_end = if let Some(idx) = without_query.find("://") {
+        Some(idx + 3)
+    } else if without_query.starts_with("//") {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(scheme_end) = prefix_end {
         let rest = &without_query[scheme_end..];
         let (authority, path) = match rest.find('/') {
             Some(slash) => (&rest[..slash], &rest[slash..]),
@@ -1228,5 +1234,9 @@ mod tests {
         assert!(!ctx.to_string().contains("PrivateUA"), "unprivileged context must strip User-Agent: {ctx}");
         assert_eq!(ctx["request"]["method"], "POST");
         assert_eq!(ctx["request"]["url"], "https://api.example.test/v1/checkout");
+
+        // Scheme-relative URLs (`//user:pass@host/path`) must also strip userinfo.
+        assert_eq!(sanitize_url("//alice:secret@api.example.test/v1/path?tok=1#frag"), "//api.example.test/v1/path");
+        assert_eq!(sanitize_url("//alice:secret@api.example.test"), "//api.example.test");
     }
 }
