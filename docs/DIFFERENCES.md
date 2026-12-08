@@ -1348,3 +1348,24 @@ Here (`dashboard/filter_query.rs`, `check` and `Cond::any_of`):
 4. **`get_execution` without an environment** looks the execution id up in
    each environment the token can see (within the application, when one is
    named) instead of answering "environment not found".
+
+## Missed-task deploy grace checks all recent deploys (2026-12-08)
+
+Rails' `CheckScheduledTasksJob` read only `MAX(deployed_at)` and skipped the
+task when `expected` was within ±15 min of that single deploy. When a second
+deploy landed more than 15 min after an earlier deploy-skipped tick — before a
+30-minute (or slower) task reached its next scheduled tick — the newer deploy
+replaced `MAX(deployed_at)` and falsely flagged the already-excused tick.
+Conversely, if a task stayed broken after a deploy-excused tick and no newer
+deploy landed, `expected` stayed inside the deploy window indefinitely.
+
+Here (`jobs/detectors.rs`, `check_scheduled_tasks`):
+
+1. **Every deploy in the task lookback window** (`deploys` since `since - 15m`,
+   using `index_deploys_on_environment_id_and_deployed_at`) participates in the
+   ±15 min grace check, not just the latest deploy.
+2. **Excused ticks advance past the deploy window** (`next_after(schedule,
+   deploy + 15m)`) until `expected` is outside every deploy window or past
+   `now - 5m`, so a follow-up deploy never un-excuses an earlier deploy's
+   skipped tick and a task that stays broken after a deploy is still caught on
+   its first unexcused tick.

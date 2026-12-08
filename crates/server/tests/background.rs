@@ -333,6 +333,97 @@ fn a_still_missed_scheduled_task_keeps_its_detection_snapshot() {
 }
 
 #[test]
+fn a_followup_deploy_does_not_unexcuse_a_scheduled_task_tick_skipped_during_an_earlier_deploy() {
+    // Regression for REBULK-274: a 30-minute task runs at 22:00:01, deploy #1
+    // lands at 22:29:47 (excusing the 22:30:00 tick), then deploy #2 lands at
+    // 22:48:33 before the 23:00:00 tick. Checking only MAX(deployed_at) moved
+    // the ±15m grace window to 22:33:33..23:03:33 and falsely flagged 22:30:00.
+    let (control, env, t, _d) = setup("missed-two-deploys");
+    let c = control.conn();
+    let t2200 = 1_796_767_200; // 2026-12-08 22:00:00 UTC
+    let insert_deploy = |deploy: &str, at: i64| {
+        let s = railwatch_server::time::utc_seconds_string(at);
+        c.execute(
+            "INSERT INTO deploys (environment_id, deploy, ref, deployed_at, created_at, updated_at) VALUES (?1, ?2, ?2, ?3, ?3, ?3)",
+            params![env, deploy, s],
+        )
+        .unwrap();
+    };
+    t.execute(
+        "INSERT INTO executions (occurred_at, kind, name, duration, group_hash, task_key, status, counters, detail, stages) \
+         VALUES (?, 'scheduled_task', 'books_network_bill_sweep', 1000, 'gsweep', 'books_network_bill_sweep', NULL, '{}', '{\"schedule\":\"every 30 minutes\"}', '[]')",
+        [railwatch_server::time::utc_seconds_string(t2200 + 1)],
+    )
+    .unwrap();
+    insert_deploy("deploy-1", t2200 + 29 * 60 + 47); // 22:29:47 UTC
+    insert_deploy("deploy-2", t2200 + 48 * 60 + 33); // 22:48:33 UTC
+
+    // At 22:52:05 UTC, 22:30:00 is still excused by deploy-1 and the next tick
+    // (23:00:00) is still in the future.
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 52 * 60 + 5).unwrap(), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM issues"), 0);
+
+    // At 23:06:00 UTC, 23:00:00 is also within ±15m of deploy-2 (22:48:33).
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 66 * 60).unwrap(), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM issues"), 0);
+
+    // At 23:36:00 UTC, 23:30:00 is outside every deploy window; a task that
+    // genuinely died after the deploy is caught with expected = 23:30:00.
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 96 * 60).unwrap(), 1);
+    let title: String = c.query_row("SELECT title FROM issues", [], |r| r.get(0)).unwrap();
+    assert_eq!(title, "Scheduled task books_network_bill_sweep missed its run (expected 2026-12-08T23:30:00Z)");
+}
+
+#[test]
+fn a_task_broken_across_a_deploy_is_flagged_on_its_first_unexcused_tick() {
+    // Previously, once `expected` fell inside a deploy window, the task was
+    // skipped forever until another deploy landed. Advancing past the deploy's
+    // grace window ensures the next unexcused tick (23:00:00) still alerts.
+    let (control, env, t, _d) = setup("missed-after-deploy");
+    let c = control.conn();
+    let t2200 = 1_796_767_200; // 2026-12-08 22:00:00 UTC
+    t.execute(
+        "INSERT INTO executions (occurred_at, kind, name, duration, group_hash, task_key, status, counters, detail, stages) \
+         VALUES (?, 'scheduled_task', 'sweep', 1000, 'gsweep2', 'sweep', NULL, '{}', '{\"schedule\":\"every 30 minutes\"}', '[]')",
+        [railwatch_server::time::utc_seconds_string(t2200 + 1)],
+    )
+    .unwrap();
+    let d1 = railwatch_server::time::utc_seconds_string(t2200 + 29 * 60 + 47); // 22:29:47 UTC
+    c.execute("INSERT INTO deploys (environment_id, deploy, ref, deployed_at, created_at, updated_at) VALUES (?1, 'd1', 'd1', ?2, ?2, ?2)", params![env, d1])
+        .unwrap();
+
+    // 22:30:00 excused by d1 -> quiet at 22:40:00.
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 40 * 60).unwrap(), 0);
+    // Still silent past 23:00:00 + 5m grace -> flagged for 23:00:00.
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 66 * 60).unwrap(), 1);
+    let title: String = c.query_row("SELECT title FROM issues", [], |r| r.get(0)).unwrap();
+    assert_eq!(title, "Scheduled task sweep missed its run (expected 2026-12-08T23:00:00Z)");
+}
+
+#[test]
+fn deploy_grace_does_not_auto_resolve_an_already_open_missed_task_issue() {
+    let (control, env, t, _d) = setup("missed-open-deploy");
+    let c = control.conn();
+    let t2200 = 1_796_767_200; // 2026-12-08 22:00:00 UTC
+    t.execute(
+        "INSERT INTO executions (occurred_at, kind, name, duration, group_hash, task_key, status, counters, detail, stages) \
+         VALUES (?, 'scheduled_task', 'sweep', 1000, 'gsweep3', 'sweep', NULL, '{}', '{\"schedule\":\"every 30 minutes\"}', '[]')",
+        [railwatch_server::time::utc_seconds_string(t2200 + 1)],
+    )
+    .unwrap();
+    // Flagged at 22:36:00 with no deploy recorded yet.
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 36 * 60).unwrap(), 1);
+    // A late-arriving deploy marker near 22:30:00 suppresses repeat occurrences
+    // until 23:05:00, but does not falsely claim the task "ran again on schedule".
+    let d1 = railwatch_server::time::utc_seconds_string(t2200 + 29 * 60 + 47);
+    c.execute("INSERT INTO deploys (environment_id, deploy, ref, deployed_at, created_at, updated_at) VALUES (?1, 'd1', 'd1', ?2, ?2, ?2)", params![env, d1])
+        .unwrap();
+    assert_eq!(detectors::check_scheduled_tasks(&c, &t, env, t2200 + 40 * 60).unwrap(), 0);
+    let status: String = c.query_row("SELECT status FROM issues", [], |r| r.get(0)).unwrap();
+    assert_eq!(status, "open");
+}
+
+#[test]
 fn quota_alerts_fire_only_for_rules_whose_environment_filter_matches_their_application() {
     let (control, env, _t, _d) = setup("quota");
     let c = control.conn();
