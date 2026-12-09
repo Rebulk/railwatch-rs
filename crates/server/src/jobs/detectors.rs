@@ -584,6 +584,9 @@ pub fn quota_check(c: &Connection, now: i64) -> Result<usize, String> {
     Ok(fired)
 }
 
+const SCHEDULED_TASK_GRACE_SECS: i64 = 300;
+const SCHEDULED_TASK_DEPLOY_GRACE_SECS: i64 = 900;
+
 /// CheckScheduledTasksJob for one environment.
 pub fn check_scheduled_tasks(c: &Connection, t: &Connection, env: i64, now: i64) -> Result<usize, String> {
     let e = |e: rusqlite::Error| e.to_string();
@@ -632,11 +635,17 @@ pub fn check_scheduled_tasks(c: &Connection, t: &Connection, env: i64, now: i64)
             Ok(Value::Hash(h)) => Some(h.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect()),
             _ => None,
         });
-    let last_deploy: Option<i64> = c
-        .query_row("SELECT MAX(deployed_at) FROM deploys WHERE environment_id = ?", [env], |r| r.get::<_, Option<String>>(0))
+    let mut deploys: Vec<i64> = c
+        .prepare("SELECT deployed_at FROM deploys WHERE environment_id = ? AND deployed_at >= ? ORDER BY deployed_at ASC")
+        .and_then(|mut s| {
+            s.query_map(params![env, time::utc_seconds_string(since - SCHEDULED_TASK_DEPLOY_GRACE_SECS)], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
         .map_err(e)?
-        .and_then(|s| time::parse_db_time(&s))
-        .map(|m| m / 1_000_000);
+        .into_iter()
+        .filter_map(|s| time::parse_db_time(&s).map(|m| m.div_euclid(1_000_000)))
+        .collect();
+    deploys.sort_unstable();
     let mut flagged = 0;
     for (key, last_run_us) in last {
         let last_run = last_run_us.div_euclid(1_000_000);
@@ -655,12 +664,29 @@ pub fn check_scheduled_tasks(c: &Connection, t: &Connection, env: i64, now: i64)
             resolve_missed(c, open_missed.as_ref(), &format!("Auto-resolved: {key} is no longer a configured recurring task."))?;
             continue;
         }
-        let Some(expected) = super::schedule::next_after(&schedule, last_run) else { continue };
-        if expected > now - 300 {
+        let Some(first_expected) = super::schedule::next_after(&schedule, last_run) else { continue };
+        if first_expected > now - SCHEDULED_TASK_GRACE_SECS {
             resolve_missed(c, open_missed.as_ref(), &format!("Auto-resolved: {key} ran again on schedule."))?;
             continue;
         }
-        if last_deploy.is_some_and(|d| expected >= d - 900 && expected <= d + 900) {
+        // A deploy restarts the worker and Solid Queue does not replay ticks
+        // that fell inside the restart window. Skip any tick within ±15 min of
+        // any deploy (not just the latest deploy, so a second deploy cannot
+        // un-excuse an earlier deploy's skipped tick before the next run), then
+        // check the first unexcused tick after it so a task that stays broken
+        // after a deploy is still caught.
+        let mut expected = first_expected;
+        while expected <= now - SCHEDULED_TASK_GRACE_SECS {
+            let Some(window_end) = deploy_grace_end(&deploys, expected) else { break };
+            match super::schedule::next_after(&schedule, window_end) {
+                Some(next) if next > expected => expected = next,
+                _ => {
+                    expected = i64::MAX;
+                    break;
+                }
+            }
+        }
+        if expected > now - SCHEDULED_TASK_GRACE_SECS {
             continue;
         }
         let title = format!("Scheduled task {key} missed its run (expected {})", time::iso8601(expected));
@@ -707,6 +733,15 @@ pub fn check_scheduled_tasks(c: &Connection, t: &Connection, env: i64, now: i64)
         }
     }
     Ok(flagged)
+}
+
+/// If `ts` falls inside any deploy's ±DEPLOY_GRACE window, returns the end of
+/// the latest such deploy's window (`d + DEPLOY_GRACE`) so the caller can jump
+/// straight to the first tick after that deploy's restart grace.
+fn deploy_grace_end(deploys: &[i64], ts: i64) -> Option<i64> {
+    let hi = deploys.partition_point(|&d| d <= ts.saturating_add(SCHEDULED_TASK_DEPLOY_GRACE_SECS));
+    let d = *deploys.get(hi.checked_sub(1)?)?;
+    (d >= ts.saturating_sub(SCHEDULED_TASK_DEPLOY_GRACE_SECS)).then(|| d.saturating_add(SCHEDULED_TASK_DEPLOY_GRACE_SECS))
 }
 
 fn resolve_missed(c: &Connection, issue: Option<&issue::Issue>, body: &str) -> Result<(), String> {
