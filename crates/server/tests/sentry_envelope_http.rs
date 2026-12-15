@@ -519,8 +519,7 @@ fn full_mounted_server_routes_sentry_envelope_past_web_api() {
                 disk,
             });
             let web_state = Arc::new(railwatch_server::web::WebState::new(c2, cfg2, tenants, hub).expect("web state"));
-            let app = railwatch_server::web::mounted("", railwatch_server::web::router(web_state), http::router(ingest_state))
-                .into_make_service_with_connect_info::<SocketAddr>();
+            let app = railwatch_server::web::mounted(web_state, http::router(ingest_state)).await.into_make_service_with_connect_info::<SocketAddr>();
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
             axum::serve(listener, app).await.unwrap();
         });

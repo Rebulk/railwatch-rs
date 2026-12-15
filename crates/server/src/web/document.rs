@@ -1,7 +1,7 @@
 //! The HTML document of a first visit: railwatch-cloud's
 //! layouts/application.html.erb without the marketing meta tags (title,
 //! viewport, csrf-token meta, icons, the dark-mode script, font preloads,
-//! the Vite entrypoints) around omega's page script and root element.
+//! the Vite entrypoints) around Inertia's page script and root element.
 
 use super::assets;
 
@@ -38,7 +38,7 @@ pub fn content_security_policy(form_origin: Option<&str>) -> String {
     format!("base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'sha256-{hash}'; connect-src 'self'; form-action 'self'{forms}")
 }
 
-pub fn render(view: &omega::View<'_>) -> String {
+pub fn render(view: &::inertia::View<'_>) -> String {
     let m = assets::manifest();
     let csrf = view.data.get(CSRF).and_then(|v| v.as_str()).unwrap_or("");
     // config::normalize_base_path allows nothing that needs escaping.
@@ -83,7 +83,7 @@ pub fn render(view: &omega::View<'_>) -> String {
 "#,
         csrf = escape_attr(csrf),
         source = escape_attr(crate::SOURCE_URL),
-        head = view.head,
+        head = view.head.join("\n"),
         body = view.body,
     )
 }

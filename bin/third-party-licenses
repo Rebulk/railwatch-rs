@@ -140,9 +140,7 @@ print("""
 Includes the C libraries those crates compile in: SQLite (public domain, via
 libsqlite3-sys), zlib (Zlib, via libz-sys), zstd (BSD-3-Clause, via
 zstd-sys), mimalloc (MIT, via libmimalloc-sys), and ring's BoringSSL-derived
-code (ISC and OpenSSL-style notices, in ring's license below).
-inertia-omega (git, github.com/cole-robertson/inertia-omega) declares MIT in
-its Cargo.toml and ships no license file, so the MIT text below stands in.""")
+code (ISC and OpenSSL-style notices, in ring's license below).""")
 print((tmp / "crates.txt").read_text().rstrip())
 PY
 

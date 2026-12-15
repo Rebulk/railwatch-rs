@@ -1,7 +1,7 @@
 # cargo deny check (CI: .github/workflows/ci.yml). Licenses: our own crates
 # are FSL-1.1-ALv2 (allowed only for them, below); every third-party crate
 # must be under one of the permissive licenses listed here. Advisories come
-# from RustSec; sources must be crates.io or the one pinned git dependency.
+# from RustSec; sources must be crates.io.
 
 [graph]
 all-features = false
@@ -49,4 +49,3 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/cole-robertson/inertia-omega"]

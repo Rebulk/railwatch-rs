@@ -54,7 +54,7 @@ async fn main() {
     let value = state.control.with(|c| railwatch_server::control::session_cookie(c, session)).expect("session").expect("just created");
     let cookie = format!("{}={}", cookies::SESSION_TOKEN, state.keys.sign(cookies::SESSION_TOKEN, &value));
     let state_keys = cookies::Keys::new(&cfg.secret().expect("secret"));
-    let app = web::router(state);
+    let app = web::router(state).await;
 
     let keys = state_keys;
     let warm: usize = a.get(5).map_or(0, |w| w.parse().unwrap());

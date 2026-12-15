@@ -13,22 +13,16 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
-
-use axum::Router;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, RawQuery};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use laravel::routing::Router;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::WebState;
 use super::inertia::{Ctx, Redirect, t_json_opt};
 use super::params::Params;
 use crate::control::now_db;
-
-type S = Arc<WebState>;
 
 /// (path under the environment, component) for every telemetry page the
 /// gem's frontend has, in railwatch-cloud's routes.rb order.
@@ -82,15 +76,14 @@ pub const PAGES: &[(&str, &str)] = &[
     ("/usage", "usage/show"),
 ];
 
-pub fn routes() -> Router<S> {
-    let mut r = Router::new();
-    for (path, component) in PAGES {
-        let full = if *path == "/" { "/apps/{app}/envs/{env}".to_string() } else { format!("/apps/{{app}}/envs/{{env}}{path}") };
-        let component: &'static str = component;
-        r = r.route(&full, get(move |cx: Ctx, Path(segments): Path<Vec<(String, String)>>, RawQuery(q): RawQuery| page(cx, component, segments, q)));
+pub fn routes(route: &mut Router) {
+    for &(path, component) in PAGES {
+        let full = if path == "/" { "/apps/{app}/envs/{env}".to_string() } else { format!("/apps/{{app}}/envs/{{env}}{path}") };
+        route.get(&full, move |cx: Ctx, Path(segments): Path<Vec<(String, String)>>, RawQuery(q): RawQuery| page(cx, component, segments, q));
     }
-    r.route("/apps/{app}/envs/{env}/saved_views", post(saved_view_create))
-        .route("/apps/{app}/envs/{env}/saved_views/{id}", patch(saved_view_update).put(saved_view_update).delete(saved_view_destroy))
+    route.post("/apps/{app}/envs/{env}/saved_views", saved_view_create);
+    route.on(&[Method::PATCH, Method::PUT], "/apps/{app}/envs/{env}/saved_views/{id}", saved_view_update);
+    route.delete("/apps/{app}/envs/{env}/saved_views/{id}", saved_view_destroy);
 }
 
 /// EnvironmentScoped#set_environment + #environment_props.
@@ -518,7 +511,6 @@ async fn saved_view_destroy(cx: Ctx, Path((app, env, id)): Path<(i64, i64, i64)>
         return r;
     }
     let fallback = format!("/apps/{}/envs/{}", scoped.application_id, scoped.id);
-    let _ = State::<S>;
     match cx.state.db(move |c| c.with(|x| x.execute("DELETE FROM saved_views WHERE id = ?", [id]))).await {
         Ok(_) => cx.redirect(Redirect::to(cx.back_or(&fallback)).notice("View deleted")),
         Err(e) => {

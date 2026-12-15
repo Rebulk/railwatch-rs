@@ -108,7 +108,7 @@ async fn one_tokens_mcp_calls_never_use_up_another_tokens_shared_address_limit()
     let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, web::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, web::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     let call = move |t: String| {
         tokio::task::spawn_blocking(move || {
             let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;

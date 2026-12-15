@@ -118,7 +118,7 @@ fn start() -> Server {
             disk: tenants.disk(),
         });
         let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, hub).expect("web state"));
-        let app = web::mounted("", web::router(state), ingest::router(ingest_state)).into_make_service_with_connect_info::<SocketAddr>();
+        let app = web::mounted(state, ingest::router(ingest_state)).await.into_make_service_with_connect_info::<SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1910,15 +1910,23 @@ fn call_span(src: &str, open: usize) -> &str {
     &src[open..]
 }
 
-/// Every (method, path) any `.route(` in src/web registers, read from the
-/// source; `&full` is env_pages' loop over PAGES, a constant is resolved in
-/// its file. Test modules are skipped.
+/// Laravel exposes the registered dashboard routes, including generated
+/// environment pages. Read the remaining Axum routes from source.
 fn source_routes() -> BTreeSet<(String, String)> {
-    let route_re = regex::Regex::new(r#"\.route\(\s*(?:"([^"]+)"|([A-Z_]+)\s*,|&full\s*,)"#).unwrap();
+    let mut out = BTreeSet::new();
+    for route in web::dashboard_routes(&web::dashboard_application("http://localhost")) {
+        for method in &route.methods {
+            // Laravel adds HEAD to GET routes with the same handler.
+            if method == "HEAD" && route.methods.iter().any(|m| m == "GET") {
+                continue;
+            }
+            out.insert((method.clone(), route.uri.clone()));
+        }
+    }
+    let route_re = regex::Regex::new(r#"\.route\(\s*(?:"([^"]+)"|([A-Z_]+)\s*,)"#).unwrap();
     let method_re = regex::Regex::new(r"\b(get|post|patch|put|delete|any)\(").unwrap();
     let mut files = Vec::new();
     walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web"), &mut files);
-    let mut out = BTreeSet::new();
     for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
         let text = std::fs::read_to_string(f).unwrap();
         let src = text.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -1932,32 +1940,26 @@ fn source_routes() -> BTreeSet<(String, String)> {
             let open = m.get(0).unwrap().start() + ".route".len();
             let methods: Vec<String> = method_re.captures_iter(call_span(src, open)).map(|c| c[1].to_uppercase()).collect();
             assert!(!methods.is_empty(), "{}: a .route( with no method: {}", f.display(), &m[0]);
-            let paths: Vec<String> = if let Some(p) = m.get(1) {
-                vec![p.as_str().to_string()]
-            } else if let Some(c) = m.get(2) {
-                let re = regex::Regex::new(&format!(r#"const {}: &str = "([^"]+)";"#, c.as_str())).unwrap();
-                vec![re.captures(src).unwrap_or_else(|| panic!("{}: const {} not found", f.display(), c.as_str()))[1].to_string()]
+            let path = if let Some(p) = m.get(1) {
+                p.as_str().to_string()
             } else {
-                PAGES
-                    .iter()
-                    .map(|(sub, _)| if *sub == "/" { "/apps/{app}/envs/{env}".to_string() } else { format!("/apps/{{app}}/envs/{{env}}{sub}") })
-                    .collect()
+                let c = m.get(2).unwrap();
+                let re = regex::Regex::new(&format!(r#"const {}: &str = "([^"]+)";"#, c.as_str())).unwrap();
+                re.captures(src).unwrap_or_else(|| panic!("{}: const {} not found", f.display(), c.as_str()))[1].to_string()
             };
-            for p in &paths {
-                for method in &methods {
-                    out.insert((method.clone(), p.clone()));
-                }
+            for method in methods {
+                out.insert((method, path.clone()));
             }
         }
     }
     out
 }
 
-/// Every route the web router registers (read from the source, so a new
+/// Every route the web router registers (read from Laravel and source, so a new
 /// one is seen) is probed by the dashboard tests, covered by the API, MCP
 /// or cable test, or exempted above with a reason; and every route those
 /// lists name still exists. PUT routes share their PATCH handler
-/// (`patch(x).put(x)`) and count as covered with it.
+/// and count as covered with it.
 #[test]
 fn every_web_route_in_the_source_is_probed_or_exempted() {
     let fx = fx();

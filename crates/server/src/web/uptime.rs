@@ -5,15 +5,12 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
-
-use axum::Router;
 use axum::extract::Path;
+use axum::http::Method;
 use axum::response::Response;
-use axum::routing::{get, patch, post};
+use laravel::routing::Router;
 use serde_json::{Value, json};
 
-use super::WebState;
 use super::controllers::{guard, internal, not_found, require_admin};
 use super::env_pages::{Scoped, scope, window_props};
 use super::inertia::{Ctx, Redirect};
@@ -21,14 +18,12 @@ use super::params::Params;
 use crate::time;
 use crate::uptime::{self, MonitorInput, probe};
 
-type S = Arc<WebState>;
-
-pub fn routes() -> Router<S> {
-    Router::new()
-        .route("/apps/{app}/envs/{env}/uptime", get(index))
-        .route("/apps/{app}/envs/{env}/uptime/monitors", post(create))
-        .route("/apps/{app}/envs/{env}/uptime/monitors/{id}", patch(update).put(update).delete(destroy))
-        .route("/apps/{app}/envs/{env}/uptime/status_page", patch(status_page_update).put(status_page_update))
+pub fn routes(route: &mut Router) {
+    route.get("/apps/{app}/envs/{env}/uptime", index);
+    route.post("/apps/{app}/envs/{env}/uptime/monitors", create);
+    route.on(&[Method::PATCH, Method::PUT], "/apps/{app}/envs/{env}/uptime/monitors/{id}", update);
+    route.delete("/apps/{app}/envs/{env}/uptime/monitors/{id}", destroy);
+    route.on(&[Method::PATCH, Method::PUT], "/apps/{app}/envs/{env}/uptime/status_page", status_page_update);
 }
 
 fn page_path(s: &Scoped) -> String {

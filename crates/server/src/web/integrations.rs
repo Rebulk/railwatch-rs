@@ -6,37 +6,32 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
-
-use axum::Router;
 use axum::extract::Path;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use laravel::routing::Router;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
-use super::WebState;
 use super::controllers::{guard, internal, not_found, require_account, require_admin};
 use super::inertia::{Ctx, Redirect, t_json_opt};
 use super::params::Params;
 use crate::alerts::integration::{self, Integration, SettingsCipher};
 use crate::alerts::rules;
 
-type S = Arc<WebState>;
-
 const INDEX: &str = "/settings/integrations";
 /// Issue::KINDS, Issue::PRIORITIES
 const ISSUE_KINDS: [&str; 3] = ["exception", "performance", "anomaly"];
 const PRIORITIES: [&str; 4] = ["low", "normal", "high", "urgent"];
 
-pub fn routes() -> Router<S> {
-    Router::new()
-        .route(INDEX, get(index).post(create))
-        .route("/settings/integrations/{id}", patch(update).put(update).delete(destroy))
-        .route("/settings/integrations/{id}/send_test", post(send_test))
-        .route("/settings/alert_rules", post(rule_create))
-        .route("/settings/alert_rules/{id}", axum::routing::delete(rule_destroy))
+pub fn routes(route: &mut Router) {
+    route.get(INDEX, index);
+    route.post(INDEX, create);
+    route.on(&[Method::PATCH, Method::PUT], "/settings/integrations/{id}", update);
+    route.delete("/settings/integrations/{id}", destroy);
+    route.post("/settings/integrations/{id}/send_test", send_test);
+    route.post("/settings/alert_rules", rule_create);
+    route.delete("/settings/alert_rules/{id}", rule_destroy);
 }
 
 fn cipher(cx: &Ctx) -> SettingsCipher {

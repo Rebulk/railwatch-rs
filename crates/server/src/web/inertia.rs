@@ -1,26 +1,27 @@
-//! Inertia for the web app: omega's layer (asset version 409, redirect
-//! rules, flash/errors through the session), the shared props
-//! InertiaController shares, and Rails-style redirects.
+//! Laravel Inertia responses with Railwatch's encrypted cookie session.
+//! The first-party adapter's session hook lets us keep existing sessions
+//! and skip consuming redirect data on speculative page loads.
 //!
 //! Flash, as the Rails app sends it (checked against rw-baseline):
 //! - the `flash` shared prop is always `{alert, warning, notice}`, nulls
 //!   included (InertiaController's inertia_share);
 //! - the page object's own `flash` field carries only the set `notice` and
-//!   `alert` (inertia_rails' default flash_keys); omega writes it from the
+//!   `alert` (inertia_rails' default flash_keys); Inertia writes it from the
 //!   session keys it reads.
 //!
 //! The redirect's flash is stored in the session under `flash` (all three
-//! keys) and omega's own key (`inertia.flash_data`, notice/alert); a
-//! prefetch never consumes either (kit's prefetch+flash fix: omega gets no
+//! keys) and Inertia's own key (`inertia.flash_data`, notice/alert); a
+//! prefetch never consumes either (kit's prefetch+flash fix: Inertia gets no
 //! session for a prefetch, and the shared prop is read without taking).
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::extract::{FromRequestParts, Request};
+use ::inertia::axum::InertiaLayer;
+use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use laravel::inertia;
 use serde_json::{Map, Value, json};
 
 use super::WebState;
@@ -31,35 +32,21 @@ use super::session::{Current, Outgoing, SessionHandle, csrf_token};
 /// The Rails flash for the next request, in the session.
 const FLASH: &str = "flash";
 
-pub fn config() -> omega::Config {
-    omega::Config::new().version_with(|| assets::manifest().version.clone()).root_view(document::render).with_all_errors(true)
+pub fn config() -> inertia::Config {
+    inertia::Config::new().version_with(|| assets::manifest().version.clone()).root_view(document::render).all_errors(true)
 }
 
 fn is_prefetch(parts: &Parts) -> bool {
     ["purpose", "sec-purpose", "x-moz"].iter().any(|n| parts.headers.get(*n).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"prefetch")))
 }
 
-pub fn layer(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
-    let inertia = omega::axum::InertiaLayer::new(config()).session(|parts: &Parts| {
+pub fn layer() -> InertiaLayer {
+    InertiaLayer::new(config()).session(|parts: &Parts| {
         if is_prefetch(parts) {
             return None;
         }
         parts.extensions.get::<SessionHandle>().cloned()
-    });
-    router.layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| {
-        let inertia = inertia.clone();
-        async move {
-            let res = inertia.handle(req, |req| async move { Ok::<_, std::convert::Infallible>(next.run(req).await) }).await;
-            let mut res = match res {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
-            if res.headers().get(omega::header::INERTIA).is_some() {
-                res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
-            }
-            res
-        }
-    }))
+    })
 }
 
 /// What a handler needs to answer like a Rails controller.
@@ -68,23 +55,23 @@ pub struct Ctx {
     pub current: Arc<Current>,
     pub session: SessionHandle,
     pub outgoing: Outgoing,
-    pub inertia: omega::Inertia,
+    pub inertia: inertia::Inertia,
     pub prefetch: bool,
     pub path: String,
     pub referer: Option<String>,
 }
 
-impl FromRequestParts<Arc<WebState>> for Ctx {
+impl FromRequestParts<()> for Ctx {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &Arc<WebState>) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &()) -> Result<Self, Self::Rejection> {
         let missing = || (StatusCode::INTERNAL_SERVER_ERROR, "web layers missing").into_response();
         Ok(Ctx {
-            state: state.clone(),
+            state: parts.extensions.get::<Arc<WebState>>().cloned().ok_or_else(missing)?,
             current: parts.extensions.get::<Arc<Current>>().cloned().ok_or_else(missing)?,
             session: parts.extensions.get::<SessionHandle>().cloned().ok_or_else(missing)?,
             outgoing: parts.extensions.get::<Outgoing>().cloned().ok_or_else(missing)?,
-            inertia: parts.extensions.get::<omega::Inertia>().cloned().ok_or_else(missing)?,
+            inertia: inertia::Inertia::from_request_parts(parts, state).await.map_err(|_| missing())?,
             prefetch: is_prefetch(parts),
             path: parts.uri.path().to_string(),
             referer: parts.headers.get(header::REFERER).and_then(|v| v.to_str().ok()).map(str::to_string),
@@ -193,7 +180,7 @@ impl Ctx {
             self.inertia.flash("alert", a);
         }
         if let Some(errors) = r.errors {
-            let mut v = omega::ValidationErrors::new();
+            let mut v = inertia::ValidationErrors::new();
             for (field, message) in errors {
                 v.add(field, message);
             }
@@ -235,21 +222,19 @@ impl Ctx {
                 self.inertia.share(k, v);
             }
         }
-        let mut page = omega::Props::new();
+        let mut page = inertia::Props::new();
         if let Value::Object(m) = props {
             for (k, v) in m {
                 page.insert(k, v);
             }
         }
         let csrf = csrf_token(&self.session);
-        self.inertia
-            .render(component, page)
-            .with_view_data(document::CSRF, csrf)
-            .with_view_data(document::BASE_PATH, self.state.config.base_path.clone())
-            .into_response()
+        let page =
+            self.inertia.render(component, page).with_view_data(document::CSRF, csrf).with_view_data(document::BASE_PATH, self.state.config.base_path.clone());
+        laravel::http::IntoResponse::into_response(page).into_http()
     }
 
-    async fn shared_props(&self) -> rusqlite::Result<Vec<(String, omega::Prop)>> {
+    async fn shared_props(&self) -> rusqlite::Result<inertia::Props> {
         let cur = &self.current;
         let user = cur.user.as_ref().map(|u| {
             json!({"id": u.id, "email": u.email, "name": u.name, "created_at": t_json(&u.created_at), "updated_at": t_json(&u.updated_at),
@@ -291,14 +276,14 @@ impl Ctx {
             Some(a) => format!("navigation-{}-{}", a.id, rails_to_f(&a.updated_at)),
             None => "navigation-guest".to_string(),
         };
-        Ok(vec![
-            ("auth".into(), omega::IntoProp::into_prop(json!({"user": user, "session": session}))),
-            ("account".into(), omega::IntoProp::into_prop(account.unwrap_or(Value::Null))),
-            ("accounts".into(), omega::IntoProp::into_prop(Value::Array(accounts))),
-            ("flash".into(), omega::IntoProp::into_prop(json!({"alert": pick("alert"), "warning": pick("warning"), "notice": pick("notice")}))),
-            ("google_oauth".into(), omega::IntoProp::into_prop(Value::Bool(self.state.config.google.is_some()))),
-            ("applications".into(), omega::lazy(move || async move { Value::Array(applications) }).once_as(nav_key).until(std::time::Duration::from_secs(30))),
-        ])
+        Ok(inertia::props! {
+            auth => json!({"user": user, "session": session}),
+            account => account,
+            accounts => accounts,
+            flash => json!({"alert": pick("alert"), "warning": pick("warning"), "notice": pick("notice")}),
+            google_oauth => self.state.config.google.is_some(),
+            applications => inertia::lazy(move || async move { Value::Array(applications) }).once_as(nav_key).until(std::time::Duration::from_secs(30)),
+        })
     }
 }
 
