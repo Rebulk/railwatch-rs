@@ -1910,29 +1910,19 @@ async fn invitation_resend(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
     guard!(invitations_limited(&cx, account));
     let token = control::base58(32);
-    let t = token.clone();
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let email: Option<String> = x
-                    .query_row(
-                        "SELECT email FROM invitations WHERE id = ? AND account_id = ? AND accepted_at IS NULL AND expires_at > ?",
-                        params![id, account, now_db()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if email.is_some() {
-                    let expires = crate::time::quoted_date_micros(crate::time::now_micros() + 7 * 86_400_000_000);
-                    x.execute(
-                        "UPDATE invitations SET token_digest = ?, expires_at = ?, updated_at = ? WHERE id = ?",
-                        params![control::digest(&t), expires, now_db(), id],
-                    )?;
-                }
-                Ok(email)
-            })
-        })
-        .await;
+    let writer = guard!(db::connection("control_writes").map_err(internal));
+    let digest = control::digest(&token);
+    let now = now_db();
+    let expires = crate::time::quoted_date_micros(crate::time::now_micros() + 7 * 86_400_000_000);
+    // Only send mail for a still-pending invitation whose token we rotated.
+    let r = db::query!(
+        writer,
+        "UPDATE invitations SET token_digest = {digest}, expires_at = {expires}, updated_at = {now}
+         WHERE id = {id} AND account_id = {account} AND accepted_at IS NULL AND expires_at > {now}
+         RETURNING email"
+    )
+    .scalar::<String>()
+    .await;
     match r {
         Ok(Some(email)) => {
             let inviter = cx.current.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();

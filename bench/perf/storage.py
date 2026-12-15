@@ -75,11 +75,12 @@ class Bucket(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         key, query, body = self.signed_request()
         if "uploads" in query:
-            self.server.parts.clear()
+            self.server.parts[key] = {}
             self.respond(b"<InitiateMultipartUploadResult><UploadId>local</UploadId></InitiateMultipartUploadResult>")
         else:
             assert query["uploadId"] == ["local"]
-            parts = self.server.parts
+            parts = self.server.parts.pop(key)
+            self.server.completed[key] = len(parts)
             assert body.count(b"<Part>") == len(parts)
             self.server.objects[key] = b"".join(parts[i] for i in range(1, len(parts) + 1))
             self.respond(b"<CompleteMultipartUploadResult/>")
@@ -87,8 +88,9 @@ class Bucket(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         key, query, body = self.signed_request()
         if "partNumber" in query:
-            self.server.parts[int(query["partNumber"][0])] = body
+            self.server.parts[key][int(query["partNumber"][0])] = body
         else:
+            self.server.completed.pop(key, None)
             self.server.objects[key] = body
         self.respond()
 
@@ -144,8 +146,14 @@ def compare(args, server, root):
         for writer, reader in reversed(pairs) if i % 2 else pairs:
             server.objects = {}
             server.parts = {}
+            server.completed = {}
             results[writer]["backup"].append(run(binaries[writer], "backup", env, src))
-            results[writer]["parts"] = len(server.parts)
+            assert not server.parts, "unfinished multipart upload"
+            if writer == "after":
+                for key, blob in server.objects.items():
+                    if len(blob) >= 8 << 20:
+                        assert server.completed.get(key, 0) > 0, f"large object bypassed multipart upload: {key}"
+            results[writer]["parts"] = sum(server.completed.values())
             assert f"{PREFIX}/control/latest.sqlite3.zst" in server.objects
             with tempfile.TemporaryDirectory(dir=root) as target:
                 results[reader]["restore"].append(run(binaries[reader], "restore", env, target))

@@ -887,6 +887,25 @@ fn invitation_emails_are_rate_limited_per_user_and_per_account() {
     assert!(s.mails(20).len() <= 20, "at most 20 mails went out");
 }
 
+#[test]
+fn only_an_updated_pending_invitation_can_be_resent() {
+    let s = start("resend-withdrawn", "open", false);
+    let (_, _, _, password) = acme(&s);
+    let mut alice = Browser::default();
+    alice.sign_in(&s, "alice@acme.test", &password);
+    assert_eq!(alice.post(&s, "/settings/members", "email=guest%40example.test&role=member").status, 302);
+    let id: i64 = one(&s, "SELECT max(id) FROM invitations", []);
+    let path = format!("/settings/invitations/{id}");
+    let digest = || one::<String>(&s, "SELECT token_digest FROM invitations WHERE id = ?", [id]);
+    let before = digest();
+    assert_eq!(alice.post(&s, &format!("{path}/resend"), "").status, 302);
+    assert_ne!(digest(), before);
+    assert_eq!(s.mails(2).len(), 2);
+    assert_eq!(alice.send(&s, "DELETE", &path, "").status, 302);
+    assert_eq!(alice.post(&s, &format!("{path}/resend"), "").status, 404);
+    assert_eq!(s.mail.lock().unwrap().len(), 2);
+}
+
 /// A user's or account's name goes into invitation subjects and bodies:
 /// it is at most 100 characters with no control characters, on every path
 /// that sets it.

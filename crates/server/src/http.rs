@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Router};
 use laravel::auth::{Authenticatable, RequestGuard};
-use laravel::http::middleware::{LimitBody, Timeout};
+use laravel::http::middleware::{LimitBody, LimitUploads, Timeout};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
@@ -90,6 +90,7 @@ pub async fn router(state: Arc<AppState>) -> Router {
                 uri.path_and_query = Some(target.parse().expect("valid request target"));
                 *req.uri_mut() = axum::http::Uri::from_parts(uri).expect("valid URI");
             }
+            normalize_wire_method(&mut req);
             kernel.oneshot(req).await.unwrap_or_else(|never| match never {})
         }
     })
@@ -174,7 +175,9 @@ fn canonical_path(path: &str) -> &str {
         Some((b, f)) if !f.contains('/') && !f.is_empty() && b != "/ingest/sourcemaps" => b,
         _ => path,
     };
-    if base.starts_with("/ingest.") || base == "/ingest/" { "/ingest/unknown" } else { base }
+    // No valid ingest path has escapes. Keep malformed bytes away from
+    // Laravel's UTF-8 parameter decoder so the counted fallback sees them.
+    if base.starts_with("/ingest.") || base == "/ingest/" || base.contains('%') { "/ingest/unknown" } else { base }
 }
 
 const ENDPOINTS: &[(&str, Method, Action)] = &[
@@ -186,21 +189,35 @@ const ENDPOINTS: &[(&str, Method, Action)] = &[
     ("/api/{project_id}/envelope", Method::POST, Action::SentryEnvelope),
 ];
 
+// Laravel's any() omits TRACE and CONNECT. Railwatch (like the Rails
+// client contract) handles method misses in the endpoint, including the
+// ingest limit and the API's format-specific 404 page.
+pub(crate) const WIRE_METHODS: &[Method] =
+    &[Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS, Method::TRACE, Method::CONNECT];
+
+/// Laravel only dispatches standard methods. Map an extension method
+/// to the same unsupported-method handler as TRACE on these wire routes.
+pub(crate) fn normalize_wire_method(req: &mut Request) {
+    if !WIRE_METHODS.contains(req.method()) {
+        *req.method_mut() = Method::TRACE;
+    }
+}
+
 pub(crate) fn routes(route: &mut laravel::routing::Router) {
     // read_bounded enforces both wire and decompressed sizes. The gem
     // needs the committed receipt even if a slow write takes over 30s.
-    route.middleware((LimitBody::none(), Timeout::none())).group(|route| {
-        route.any("/up", health);
+    route.middleware((LimitBody::none(), LimitUploads::none(), Timeout::none())).group(|route| {
+        route.on(WIRE_METHODS, "/up", health);
         for &(path, ref method, action) in ENDPOINTS {
             // An unsupported method is a counted 404, including HEAD on ping.
-            route.any(path, move |Extension(state): Extension<Arc<AppState>>, req: Request| async move {
+            route.on(WIRE_METHODS, path, move |Extension(state): Extension<Arc<AppState>>, req: Request| async move {
                 let selected = (req.method() == method).then_some(action);
                 let sentry = action == Action::SentryEnvelope;
                 let response = dispatch(state, req, selected, sentry).await;
                 if sentry { with_sentry_cors(response) } else { response }
             });
         }
-        route.any("/ingest/{*rest}", |Extension(state): Extension<Arc<AppState>>, req: Request| dispatch(state, req, None, false));
+        route.on(WIRE_METHODS, "/ingest/{*rest}", |Extension(state): Extension<Arc<AppState>>, req: Request| dispatch(state, req, None, false));
     });
 }
 

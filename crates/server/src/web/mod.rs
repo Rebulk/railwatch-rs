@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{OriginalUri, Request};
-use laravel::http::middleware::{ConvertEmptyStringsToNull, HandleCors, LimitBody, SpoofMethods, TrimStrings, TrustHosts};
+use laravel::http::middleware::{ConvertEmptyStringsToNull, HandleCors, LimitBody, LimitUploads, SpoofMethods, Timeout, TrimStrings, TrustHosts};
 use tower::ServiceExt;
 
 use crate::config::{Config, Signup};
@@ -197,15 +197,19 @@ pub fn application(url: &str, smtp: Option<&crate::config::Smtp>, path: &std::pa
             middleware.api(|api| {
                 // API and MCP handlers cap their own reads and encode a
                 // protocol-specific response on overflow.
-                api.append(redirect_host::RedirectHost).append(proxy_auth::VerifyProxy).append(LimitBody::none());
+                api.append(redirect_host::RedirectHost).append(proxy_auth::VerifyProxy).append(LimitBody::none()).append(LimitUploads::none());
             });
             middleware.remove::<HandleCors>().remove::<TrustHosts>().remove::<SpoofMethods>().remove::<TrimStrings>().remove::<ConvertEmptyStringsToNull>();
         })
         .with_routing(|routing, _| {
             routing.routes(crate::http::routes);
             routing.api_prefix("").api(|route| {
-                mcp::routes(route);
-                api::routes(route);
+                // A blocking mutation cannot be cancelled by dropping the HTTP
+                // future. Never tell a client to retry a still-committing write.
+                route.middleware(Timeout::none()).group(|route| {
+                    mcp::routes(route);
+                    api::routes(route);
+                });
                 status_page::routes(route);
                 route.get("/cable", cable::upgrade);
                 route.get("/vite/{*path}", controllers::asset);
@@ -252,6 +256,7 @@ async fn with_fallback(state: Arc<WebState>, fallback: Router) -> Router {
     let pages = app.clone().into_router();
     Router::new().fallback(move |mut request: Request| {
         let service = if paths.at(request.uri().path()).is_ok() {
+            api::prepare_wire_request(&mut request);
             let ip = state.client_ip(&request);
             if state.config.trust_proxy {
                 mcp::capture_scheme(&mut request);

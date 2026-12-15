@@ -731,12 +731,20 @@ mod tests {
             from: "Railwatch <alerts@example.com>".into(),
         };
         let (dir, c, integration, issue) = seeded_with_smtp("notify", 1, 10, Some(smtp));
-        let (_, key, mut ctx) = delivered(&c, &dir, integration, issue);
+        let (mut expected, key, mut ctx) = delivered(&c, &dir, integration, issue);
         let fake = c.application().scope(async || notification::fake()).await;
         deliver(&ctx, &c).await.unwrap();
         let route = Destination::Webhook { url: "https://hooks.example.com/railwatch".into(), secret: Some("s3cret".into()), event_id: key };
-        let body = rjson::generate(&ctx.webhook_body()).unwrap();
-        fake.assert_sent_to_where::<HttpAlert>(&route, |sent| !sent.queued() && sent.message::<HttpChannel>() == Some(&body));
+        expected.as_object_mut().unwrap().remove("sent_at");
+        fake.assert_sent_to_where::<HttpAlert>(&route, |sent| {
+            let Some(body) = sent.message::<HttpChannel>() else {
+                return false;
+            };
+            let mut payload: serde_json::Value = serde_json::from_str(body).unwrap();
+            let sent_at = payload.as_object_mut().unwrap().remove("sent_at").unwrap();
+            chrono::DateTime::parse_from_rfc3339(sent_at.as_str().unwrap()).unwrap();
+            !sent.queued() && payload == expected
+        });
 
         ctx.integration_kind = "slack".into();
         ctx.settings = crate::rhash! { "webhook_url" => "https://hooks.slack.com/services/test" };

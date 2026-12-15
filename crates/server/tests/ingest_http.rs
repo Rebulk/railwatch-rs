@@ -395,6 +395,28 @@ fn over_the_budget_with_only_today_left_ingest_answers_503_until_within() {
 }
 
 #[test]
+fn wire_misses_keep_their_status_and_count_against_the_address() {
+    let s = start(2, 0);
+    assert_eq!(request(s.addr, "TRACE", "/up", &[], b"").0, 404);
+    assert_eq!(request(s.addr, "TRACE", "/ingest/ping", &[], b"").0, 404);
+    assert_eq!(request(s.addr, "POST", "/ingest/%FF", &[], b"").0, 404);
+    assert_eq!(request(s.addr, "GET", "/ingest/ping", &[], b"").0, 429);
+}
+
+#[test]
+fn ingest_keeps_its_own_raw_limit_for_multipart_content_type() {
+    let s = start(0, 0);
+    let headers = [("Authorization", format!("Bearer {}", s.token)), ("Content-Type", "multipart/form-data; boundary=test".into())];
+    let mut body = ndjson(&[fixture("log")]);
+    for _ in 0..17 {
+        body.resize(body.len() + (1 << 20), b' ');
+        body.push(b'\n');
+    }
+    body.push(b'\n');
+    assert_eq!(request(s.addr, "POST", "/ingest", &headers, &body).0, 200);
+}
+
+#[test]
 fn rate_limits_answer_429_with_retry_after() {
     let s = start(0, 3);
     let body = gzip(&ndjson(&[fixture("log")]));

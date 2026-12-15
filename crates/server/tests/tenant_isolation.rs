@@ -1923,15 +1923,15 @@ fn every_web_route_in_the_source_is_probed_or_exempted() {
     // The REST probes use fixture names ({app}, {issue}) while handlers
     // use controller parameter names ({application_id}, {id}).
     let param = regex::Regex::new(r"\{[a-z_]+\}").unwrap();
-    let api_paths: BTreeSet<_> = API_ROUTES.iter().map(|(_, _, path)| param.replace_all(path.split('?').next().unwrap(), "{}").into_owned()).collect();
-    let mut registered = BTreeSet::new();
-    for (method, path) in &source {
-        if path.starts_with("/api/v1/") && path != "/api/v1/{*rest}" {
-            registered.insert(param.replace_all(path, "{}").into_owned());
-            covered.insert((method.clone(), path.clone()));
-        }
-    }
-    assert_eq!(registered, api_paths, "Laravel REST endpoints vs API isolation probes");
+    let normalize = |method: &str, path: &str| (method.to_owned(), param.replace_all(path.split('?').next().unwrap(), "{}").into_owned());
+    let probes: BTreeSet<_> = API_ROUTES.iter().map(|(_, method, path)| normalize(method, path)).collect();
+    let actions: BTreeSet<_> = web::api::registered_endpoints()
+        .map(|(method, path)| {
+            covered.insert(("ANY".to_owned(), path.to_owned()));
+            normalize(method.as_str(), path)
+        })
+        .collect();
+    assert_eq!(actions, probes, "REST actions vs API isolation probes");
     let mut missing = Vec::new();
     for (m, p) in &source {
         let key = (m.clone(), p.clone());
@@ -2000,7 +2000,7 @@ fn laravel_rest_routes_preserve_rails_aliases_and_methods() {
     let get = |path: &str| api(&fx.s, token, "GET", path, None);
     let list = get("/api/v1/applications");
     assert_eq!(list.status, 200);
-    for alias in ["/api/v1/applications.json/", "/api/v1//applications/", "/api/v1/%61pplications"] {
+    for alias in ["/api/v1/applications.json/", "/api/v1//applications/", "/api/v1/%61pplications", "/api/v1/applications.%FF"] {
         let result = get(alias);
         assert_eq!(result.status, 200, "{alias}");
         assert_eq!(result.body, list.body, "{alias}");
@@ -2009,7 +2009,27 @@ fn laravel_rest_routes_preserve_rails_aliases_and_methods() {
     assert_eq!(get(&show).status, 200);
     assert_eq!(get(&format!("{show}.json")).body, get(&show).body);
     assert_eq!(get(&format!("/api/v1/applications/{}.json", fx.b.apps[0].id)).status, 404);
-    assert_eq!(api(&fx.s, token, "POST", "/api/v1/me", None).status, 404);
+    for path in ["/api/v1/me", "/api/v1/me.json"] {
+        let missing = api(&fx.s, token, "POST", path, None);
+        assert_eq!(missing.status, 404);
+        for method in ["TRACE", "PROPFIND"] {
+            let result = api(&fx.s, token, method, path, None);
+            assert_eq!(result.status, 404);
+            assert_eq!(result.body, missing.body);
+        }
+    }
+}
+
+#[test]
+fn multipart_requests_keep_the_api_and_mcp_body_errors() {
+    let fx = fx();
+    let headers = [("Content-Type".to_owned(), "multipart/form-data; boundary=test".to_owned())];
+    let body = vec![b'x'; 17 << 20];
+    for path in ["/api/v1/me", "/mcp"] {
+        let response = raw(fx.s.addr, "POST", path, &headers, &body);
+        assert_eq!(response.status, 413);
+        assert_eq!(response.json(), json!({"error":"body too large"}));
+    }
 }
 
 #[test]

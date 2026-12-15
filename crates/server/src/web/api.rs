@@ -49,18 +49,45 @@ pub fn rate_limit() -> FixedWindow<(&'static str, i64)> {
     FixedWindow::new(RATE_LIMIT)
 }
 
+/// Laravel lists the transport routes as ANY to support Rails errors.
+/// Expose their actual action verbs for the isolation coverage check.
+pub fn registered_endpoints() -> impl Iterator<Item = (&'static Method, &'static str)> {
+    ENDPOINTS.iter().flat_map(|endpoint| endpoint.actions.iter().map(move |(method, _)| (method, endpoint.path)))
+}
+
+#[derive(Clone)]
+struct RawApiUri(axum::http::Uri);
+
+/// Send escaped URLs to the alias handler without decoding wildcard
+/// parameters twice. Railwatch decodes even non-UTF-8 bytes like Rails.
+pub(super) fn prepare_wire_request(req: &mut Request) {
+    if !req.uri().path().starts_with("/api/v1/") {
+        return;
+    }
+    crate::http::normalize_wire_method(req);
+    if req.uri().path().contains('%') {
+        let uri = std::mem::replace(req.uri_mut(), axum::http::Uri::from_static("/api/v1/_alias"));
+        req.extensions_mut().insert(RawApiUri(uri));
+    }
+}
+
 /// Laravel selects the endpoint for canonical URLs. Keep an alias handler
 /// for Rails format suffixes, repeated slashes and percent-encoded literals.
 /// Wrong methods need the same 404 page as an unknown URL.
 pub fn routes(router: &mut Router) {
     for endpoint in ENDPOINTS {
-        router.any(endpoint.path, move |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| handle(state, req, Some(endpoint)));
+        router.on(crate::http::WIRE_METHODS, endpoint.path, move |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| {
+            handle(state, req, Some(endpoint))
+        });
     }
-    router.any("/api/v1/{*rest}", |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| handle(state, req, None));
+    router.on(crate::http::WIRE_METHODS, "/api/v1/{*rest}", |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| handle(state, req, None));
 }
 
 async fn handle(state: Arc<WebState>, req: Request, endpoint: Option<&Endpoint>) -> Response {
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    if let Some(raw) = parts.extensions.remove::<RawApiUri>() {
+        parts.uri = raw.0;
+    }
     let proxied = match Token::proxied_claims(&parts) {
         Ok(p) => p,
         Err(refused) => return render(&parts.method, &parts.headers, StatusCode::FORBIDDEN, &refused).into_response(),
@@ -268,8 +295,11 @@ type Routed = (Action, Vec<(&'static str, String)>, Option<String>);
 /// Parse Rails path parameters, including the optional final .format.
 /// The offline compatibility harness uses the same endpoint table.
 fn route(method: &Method, path: &str, endpoint: Option<&Endpoint>) -> Option<Routed> {
-    let path = path.strip_prefix("/api/v1/")?;
-    let mut segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect();
+    let mut parts = path.strip_prefix('/')?.split('/').filter(|s| !s.is_empty());
+    if parts.next()? != "api" || parts.next()? != "v1" {
+        return None;
+    }
+    let mut segments: Vec<_> = parts.map(percent_decode).collect();
     let last = segments.last_mut()?;
     let format = if let Some(dot) = last.rfind('.') {
         let suffix = last.split_off(dot);
@@ -2211,6 +2241,8 @@ mod tests {
         assert_eq!(req(&f, Method::DELETE, &format!("/api/v1/issues/{}", f.issue), Some("full"), None).status, 404);
         assert_eq!(get(&f, "/api/v1/me.json", "full").0, 200, "(.:format)");
         assert_eq!(get(&f, "/api/v1/me/", "full").0, 200, "trailing slash");
+        assert_eq!(get(&f, "/api//v1/me", "full").0, 200);
+        assert_eq!(get(&f, "/api/v1/me.%FF", "full").0, 200);
         // A malformed JSON body: 400 page, but only once params are read.
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {}", f.tokens["full"])).unwrap());
