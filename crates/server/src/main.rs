@@ -1609,7 +1609,7 @@ fn serve() -> ExitCode {
         if cfg.trusted_proxy_secret.is_some() {
             tracing::warn!("trusted proxy auth on: a request signed with trusted_proxy_secret_file's secret is whoever it names");
         }
-        let app = web::mounted(&base_path, web::router(web_state), http::router(state.clone()));
+        let app = web::mounted(web_state, http::router(state.clone())).await;
         let app = railwatch_server::serve::source_link(railwatch_server::serve::hsts(app, cfg.hsts()));
         let listener = railwatch_server::tls::Listener::new(listener, tls);
         match socket {

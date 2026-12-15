@@ -1,10 +1,10 @@
 //! The web app: railwatch-cloud's browser side (ApplicationController,
 //! InertiaController, the cloud-only controllers) over the control DB,
-//! rendering the real React pages through inertia-omega.
+//! rendering the real React pages with Laravel Rust and Inertia.
 //!
 //! Per request, in order: the session middleware (`session.rs`) decrypts
 //! the session cookie, resolves Current (session, user, account), checks
-//! CSRF on non-GET, and writes cookies back; omega's Inertia layer runs
+//! CSRF on non-GET, and writes cookies back; the Inertia layer runs
 //! inside it; handlers (`controllers.rs`, `env_pages.rs`) render pages or
 //! redirect with flash.
 
@@ -43,7 +43,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{OriginalUri, Request};
+use laravel::http::middleware::{ConvertEmptyStringsToNull, SpoofMethods, TrimStrings, TrustHosts};
+use tower::ServiceExt;
 
 use crate::config::{Config, Signup};
 use crate::control::Control;
@@ -152,19 +154,62 @@ impl WebState {
 
 /// Everything browser-facing. The ingest router (http.rs) handles /ingest,
 /// /up and is the fallback for anything this one does not route.
-pub fn router(state: Arc<WebState>) -> Router {
+pub async fn router(state: Arc<WebState>) -> Router {
+    with_fallback(state, Router::new()).await
+}
+
+/// The dashboard's Laravel application, including its complete route table.
+pub fn dashboard_application(url: &str) -> laravel::Application {
+    // The embedded dashboard uses Railwatch configuration even when started
+    // from another application's directory. Never load that app's .env.
+    laravel::Application::configure()
+        .replace_env(Default::default())
+        .with_env("APP_URL", url)
+        .with_env("CACHE_STORE", "memory")
+        .with_middleware(|middleware, _| {
+            // Railwatch handles virtual hosts, parses Rack parameters and
+            // checks CSRF against the original HTTP method.
+            middleware.web(|web| {
+                // The outer session layer already owns cookies and CSRF.
+                *web = laravel::http::MiddlewareGroup::new().with(laravel::http::layer(inertia::layer()));
+            });
+            middleware.remove::<TrustHosts>().remove::<SpoofMethods>().remove::<TrimStrings>().remove::<ConvertEmptyStringsToNull>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                controllers::routes(route);
+                env_pages::routes(route);
+                issues::routes(route);
+                alerts::routes(route);
+                integrations::routes(route);
+                sessions_oauth::routes(route);
+                uptime::routes(route);
+            });
+        })
+        .create()
+}
+
+/// Only the web group belongs to the dashboard. Laravel also registers
+/// framework endpoints (such as workflow resume) outside that group.
+pub fn dashboard_routes(app: &laravel::Application) -> impl Iterator<Item = &laravel::routing::RouteInfo> {
+    let layer = std::any::type_name::<::inertia::axum::InertiaLayer>();
+    app.routes().iter().filter(move |route| route.middleware.iter().any(|name| name == layer))
+}
+
+async fn with_fallback(state: Arc<WebState>, fallback: Router) -> Router {
     let mounted = !state.config.base_path.is_empty();
-    let pages = controllers::routes()
-        .merge(env_pages::routes())
-        .merge(issues::routes())
-        .merge(alerts::routes())
-        .merge(integrations::routes())
-        .merge(sessions_oauth::routes())
-        .merge(uptime::routes());
-    let pages = inertia::layer(pages);
-    let pages = session::layer(pages, state.clone());
+
+    let app = dashboard_application(&state.config.url);
+    app.boot().await.expect("boot Railwatch dashboard");
+    // Unmatched paths belong to the ingest service. Never serve public/
+    // from the working directory of a self-hosted binary.
+    let mut paths = matchit::Router::new();
+    for path in dashboard_routes(&app).map(|r| &r.uri).collect::<std::collections::BTreeSet<_>>() {
+        paths.insert(path.clone(), ()).expect("valid dashboard route");
+    }
+    let paths = Arc::new(paths);
+    let pages = session::layer(app.into_router(), state.clone());
     let router = Router::new()
-        .merge(pages)
         // McpController: bearer-token auth, outside the session layer.
         .merge(mcp::routes())
         // /api/v1, the same tokens.
@@ -185,23 +230,41 @@ pub fn router(state: Arc<WebState>) -> Router {
     // Mounted at /railwatch, the bundle's hard-coded /railwatch/beacon
     // arrives here as /beacon.
     let router = if mounted { router.route("/beacon", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT })) } else { router };
-    // Outermost: X-Railwatch-Proxy-Auth is checked and removed before any
-    // route (pages, cable, MCP, API) sees the request.
-    let router = router.layer(axum::middleware::from_fn_with_state(state.clone(), proxy_auth::layer));
-    // Outside that: pages asked for on a host name being retired move to
-    // `url` before anything else runs (redirect_host.rs).
-    router.layer(axum::middleware::from_fn_with_state(state.clone(), redirect_host::layer)).with_state(state)
+    // Laravel wraps its entire kernel in an Axum fallback service. Dispatch
+    // only registered paths to it, before entering any browser middleware.
+    // Matching without extracting params lets Laravel extract them once.
+    let pages = browser_layers(pages, &state);
+    browser_layers(router.with_state(state.clone()), &state).fallback(move |request: Request| {
+        let service = if paths.at(request.uri().path()).is_ok() { pages.clone() } else { fallback.clone() };
+        service.oneshot(request)
+    })
 }
 
-/// `router` under `base_path` (when set), with `fallback` (the ingest API)
-/// for everything else, so `/ingest` and `/up` stay at the root. The
-/// ingest API never reads X-Railwatch-Proxy-Auth; it is dropped there too.
-pub fn mounted(base_path: &str, pages: Router, fallback: Router) -> Router {
+fn browser_layers(router: Router, state: &Arc<WebState>) -> Router {
+    router
+        .layer(axum::middleware::from_fn_with_state(state.clone(), proxy_auth::layer))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), redirect_host::layer))
+}
+
+/// Only browser routes move under the mount. The ingest service always
+/// sees the original root path and never receives proxy credentials.
+pub async fn mounted(state: Arc<WebState>, fallback: Router) -> Router {
     let fallback = fallback.layer(axum::middleware::map_request(|mut req: Request| async move {
+        // A dashboard mount can overlap an ingest prefix (e.g. /api).
+        // Undo nest's path stripping before the ingest service dispatches.
+        if let Some(OriginalUri(uri)) = req.extensions().get::<OriginalUri>().cloned() {
+            *req.uri_mut() = uri;
+        }
         req.headers_mut().remove(proxy_auth::HEADER);
         req
     }));
-    if base_path.is_empty() { pages.fallback_service(fallback) } else { Router::new().nest(base_path, pages).fallback_service(fallback) }
+    let base_path = state.config.base_path.clone();
+    if base_path.is_empty() {
+        with_fallback(state, fallback).await
+    } else {
+        let pages = with_fallback(state, fallback.clone()).await;
+        Router::new().nest(&base_path, pages).fallback_service(fallback)
+    }
 }
 
 /// The telemetry cursor signing key (CursorPage's message_verifier).

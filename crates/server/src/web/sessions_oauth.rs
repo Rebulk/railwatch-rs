@@ -10,18 +10,14 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
-
-use axum::Router;
 use axum::extract::Path;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use axum::routing::get;
+use laravel::routing::Router;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use super::WebState;
 use super::controllers::{internal, not_found};
 use super::google_oauth2::{self as strategy, Failure, Identity, PROVIDER};
 use super::inertia::{Ctx, Redirect};
@@ -30,18 +26,16 @@ use super::session::{csrf_token, same_origin};
 use crate::config::Signup;
 use crate::control::{self, ModelError, now_db};
 
-type S = Arc<WebState>;
-
 /// Exempt from the session layer's header-only CSRF check: the button is a
 /// plain HTML form whose token is the `authenticity_token` field
 /// (omniauth-rails_csrf_protection), checked by `request_phase` itself.
 pub const REQUEST_PATH: &str = "/auth/google_oauth2";
 
-pub fn routes() -> Router<S> {
-    Router::new()
-        .route(REQUEST_PATH, get(|| async { not_found() }).post(request_phase))
-        .route("/auth/{provider}/callback", get(create))
-        .route("/auth/failure", get(failure))
+pub fn routes(route: &mut Router) {
+    route.get(REQUEST_PATH, || async { not_found() });
+    route.post(REQUEST_PATH, request_phase);
+    route.get("/auth/{provider}/callback", create);
+    route.get("/auth/failure", failure);
 }
 
 const UNAVAILABLE: &str = "Google sign-in is not available right now.";

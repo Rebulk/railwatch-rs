@@ -158,6 +158,16 @@ Env: `RAILWATCH_RATE_LIMIT_IP` (2400/min), `RAILWATCH_RATE_LIMIT_ENV` (600/min),
 
 ## The web app
 
+Laravel Rust 0.2 routes the dashboard and renders React pages through
+Inertia 3. The Laravel web group uses the first-party Inertia adapter's
+session hook to keep Railwatch's encrypted cookies, CSRF checks and
+one-time messages. The server embeds the Vite build. It needs no separate
+Node process or Laravel environment file.
+
+Register dashboard routes with the Laravel router in `crates/server/src/web`.
+The surrounding Axum service handles ingestion, health checks, the API,
+MCP, live connections, public status pages and embedded assets.
+
 ```sh
 export RAILWATCH_DATA_DIR=./data RAILWATCH_URL=https://railwatch.example.com
 target/release/railwatch setup                # admin, account, first app + env; prints RAILWATCH_INGEST_URL + token

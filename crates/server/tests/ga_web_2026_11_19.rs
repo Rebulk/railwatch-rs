@@ -144,7 +144,7 @@ fn start(name: &str, signup: &str, proxy: bool) -> Server {
         let (tx, _rx) = followups::channel();
         let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx);
         let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).expect("web state"));
-        let app = web::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        let app = web::router(state.clone()).await.into_make_service_with_connect_info::<SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1031,4 +1031,42 @@ fn a_proxied_request_cannot_revoke_or_replace_the_users_tokens_for_other_account
     native.sign_in(&s, "boss@other.test", &password);
     native.send(&s, "DELETE", "/settings/profile/revoke_mcp_token", &format!("token_id={theirs}"));
     assert!(revoked(theirs), "signed in directly, the user manages it");
+}
+
+#[test]
+fn inertia_visits_preserve_redirect_data_until_the_next_render() {
+    let server = start("inertia-visits", "open", false);
+    let mut browser = Browser::default();
+    // Framework-internal endpoints must never join the browser routes.
+    for method in ["GET", "POST"] {
+        let other = browser.request(&server, method, "/_workflow/resume", None, &[]);
+        assert_eq!(other.status, 404);
+        assert!(other.header("set-cookie").is_none());
+    }
+    let initial = browser.get(&server, "/sign_up");
+    assert_eq!(initial.status, 200);
+    assert!(initial.body.contains(r#"<script data-page="app" type="application/json">"#));
+    let page = initial.page();
+    let version = page["version"].as_str().unwrap();
+    let visit = [("X-Inertia", "true"), ("X-Inertia-Version", version)];
+    let invalid = browser.post(&server, "/sign_up", "terms=0");
+    assert_eq!(invalid.location(), "/sign_up");
+    let stale = browser.request(&server, "GET", "/sign_up", None, &[visit[0], ("X-Inertia-Version", "old")]);
+    assert_eq!(stale.status, 409);
+    assert!(stale.header("X-Inertia-Location").unwrap().ends_with("/sign_up"));
+    let prefetch = browser.request(&server, "GET", "/sign_up", None, &[visit[0], visit[1], ("Purpose", "prefetch")]);
+    assert_eq!(prefetch.status, 200);
+    let next = browser.request(&server, "GET", "/sign_up", None, &visit);
+    assert_eq!(next.header("X-Inertia"), Some("true"));
+    let page: Value = serde_json::from_str(&next.body).unwrap();
+    assert_eq!(page["props"]["errors"]["terms"], json!(["Accept the Terms of Service and Privacy Policy to continue"]));
+    let after = browser.get(&server, "/sign_up").page();
+    assert_eq!(after["props"]["errors"], json!({}));
+
+    let redirect = browser.post(&server, "/sign_in", "email=guest%40example.test&password=wrong");
+    let next = browser.request(&server, "GET", redirect.location(), None, &visit);
+    let page: Value = serde_json::from_str(&next.body).unwrap();
+    assert_eq!(page["flash"]["alert"], "That email or password is incorrect");
+    assert_eq!(page["props"]["flash"]["alert"], page["flash"]["alert"]);
+    assert!(browser.get(&server, "/sign_in").page()["flash"]["alert"].is_null());
 }

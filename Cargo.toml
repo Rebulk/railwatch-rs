@@ -4,13 +4,12 @@ members = ["crates/server", "crates/load"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.99"
 publish = false
 license = "FSL-1.1-ALv2"
 
 [workspace.dependencies]
-# The Inertia.js protocol (Phase 3): the inertia-omega fork, pinned by rev.
-omega = { package = "inertia-omega", git = "https://github.com/cole-robertson/inertia-omega", rev = "06754a74f1887a7df1cb4dc0c702597cb61a98ed", default-features = false, features = ["axum", "tower-sessions"] }
+laravel-rust = { version = "0.2", default-features = false, features = ["inertia"] }
 
 [profile.release]
 lto = "thin"

@@ -109,11 +109,14 @@ async fn mounted_under_a_base_path_behind_a_trusted_proxy() {
         .route("/echo", axum::routing::get(|h: axum::http::HeaderMap| async move { if h.contains_key(proxy_auth::HEADER) { "leaked" } else { "stripped" } }))
         .layer(axum::middleware::from_fn_with_state(off_state.clone(), proxy_auth::layer))
         .with_state(off_state.clone());
-    let off_app = web::mounted(&cfg.base_path, web::router(off_state), http::router(state.clone())).into_make_service_with_connect_info::<SocketAddr>();
+    let off_app = web::mounted(off_state, http::router(state.clone())).await.into_make_service_with_connect_info::<SocketAddr>();
     let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let off_addr = off_listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(off_listener, off_app).await.unwrap() });
-    let app = web::mounted(&cfg.base_path, web::router(web_state).merge(echo.clone()), http::router(state)).into_make_service_with_connect_info::<SocketAddr>();
+    let app = web::mounted(web_state, http::router(state))
+        .await
+        .merge(axum::Router::new().nest(&cfg.base_path, echo.clone()))
+        .into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -145,6 +148,18 @@ async fn mounted_under_a_base_path_behind_a_trusted_proxy() {
     assert!(html.contains(r#"<meta name="action-cable-url" content="/railwatch/cable">"#), "cable under the mount");
     assert!(html.contains(r#"src="/railwatch/vite/assets/"#), "the entry script under the mount");
     assert!(html.contains(r#"href="/railwatch/icon.png""#));
+    let visit: serde_json::Value = http
+        .get(format!("{base}/railwatch/sign_in?next=dashboard"))
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", web::assets::manifest().version.as_str())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(visit["url"], "/railwatch/sign_in?next=dashboard");
+    assert_eq!(visit["component"], "sessions/new");
     let script = html.split(r#"src="/railwatch/vite/"#).nth(1).unwrap().split('"').next().unwrap();
     let js = get(&format!("/railwatch/vite/{script}"), None).await.unwrap();
     assert_eq!(js.status(), 200, "assets served under the mount");

@@ -15,11 +15,10 @@
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::Path;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use laravel::routing::Router;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -30,47 +29,56 @@ use super::mailer;
 use super::params::Params;
 use crate::control::{self, AcceptError, ModelError, now_db};
 
-type S = Arc<WebState>;
-
-pub fn routes() -> Router<S> {
-    Router::new()
-        .route("/", get(home))
-        .route("/sign_in", get(sign_in_new).post(sign_in_create))
-        .route("/sign_up", get(sign_up_new).post(sign_up_create))
-        .route("/sessions/{id}", delete(session_destroy))
-        .route("/users", delete(user_destroy))
-        .route("/identity/email_verification", get(email_verification_show).post(email_verification_create))
-        .route("/identity/password_reset/new", get(password_reset_new))
-        .route("/identity/password_reset/edit", get(password_reset_edit))
-        .route("/identity/password_reset", post(password_reset_create).patch(password_reset_update).put(password_reset_update))
-        .route("/invitations/{token}", get(invitation_show))
-        .route("/dashboard", get(dashboard))
-        .route("/accounts/new", get(account_new))
-        .route("/accounts", post(account_create))
-        .route("/accounts/{id}", delete(account_destroy))
-        .route("/accounts/{id}/switch", post(account_switch))
-        .route("/apps/new", get(application_new))
-        .route("/apps", post(application_create))
-        .route("/apps/{app}", get(application_show).patch(application_update).put(application_update).delete(application_destroy))
-        .route("/apps/{app}/edit", get(application_edit))
-        .route("/apps/{app}/envs/new", get(environment_new))
-        .route("/apps/{app}/envs", post(environment_create))
-        .route("/apps/{app}/envs/{env}/edit", get(environment_edit))
-        .route("/apps/{app}/envs/{env}", patch(environment_update).put(environment_update).delete(environment_destroy))
-        .route("/apps/{app}/envs/{env}/rotate_token", post(environment_rotate_token))
-        .route("/apps/{app}/envs/{env}/pause", post(environment_pause))
-        .route("/settings/profile", get(profile_show).patch(profile_update).put(profile_update))
-        .route("/settings/profile/generate_mcp_token", post(profile_generate_token))
-        .route("/settings/profile/revoke_mcp_token", delete(profile_revoke_token))
-        .route("/settings/password", get(password_show).patch(password_update).put(password_update))
-        .route("/settings/email", get(email_show).patch(email_update).put(email_update))
-        .route("/settings/sessions", get(sessions_index))
-        .route("/settings/appearance", get(appearance))
-        .route("/settings/members", get(members_index).post(members_create))
-        .route("/settings/members/{id}", patch(members_update).put(members_update).delete(members_destroy))
-        .route("/settings/members/{id}/transfer_ownership", post(members_transfer))
-        .route("/settings/invitations/{id}", delete(invitation_destroy))
-        .route("/settings/invitations/{id}/resend", post(invitation_resend))
+pub fn routes(route: &mut Router) {
+    route.get("/", home);
+    route.get("/sign_in", sign_in_new);
+    route.post("/sign_in", sign_in_create);
+    route.get("/sign_up", sign_up_new);
+    route.post("/sign_up", sign_up_create);
+    route.delete("/sessions/{id}", session_destroy);
+    route.delete("/users", user_destroy);
+    route.get("/identity/email_verification", email_verification_show);
+    route.post("/identity/email_verification", email_verification_create);
+    route.get("/identity/password_reset/new", password_reset_new);
+    route.get("/identity/password_reset/edit", password_reset_edit);
+    route.post("/identity/password_reset", password_reset_create);
+    route.on(&[Method::PATCH, Method::PUT], "/identity/password_reset", password_reset_update);
+    route.get("/invitations/{token}", invitation_show);
+    route.get("/dashboard", dashboard);
+    route.get("/accounts/new", account_new);
+    route.post("/accounts", account_create);
+    route.delete("/accounts/{id}", account_destroy);
+    route.post("/accounts/{id}/switch", account_switch);
+    route.get("/apps/new", application_new);
+    route.post("/apps", application_create);
+    route.get("/apps/{app}", application_show);
+    route.on(&[Method::PATCH, Method::PUT], "/apps/{app}", application_update);
+    route.delete("/apps/{app}", application_destroy);
+    route.get("/apps/{app}/edit", application_edit);
+    route.get("/apps/{app}/envs/new", environment_new);
+    route.post("/apps/{app}/envs", environment_create);
+    route.get("/apps/{app}/envs/{env}/edit", environment_edit);
+    route.on(&[Method::PATCH, Method::PUT], "/apps/{app}/envs/{env}", environment_update);
+    route.delete("/apps/{app}/envs/{env}", environment_destroy);
+    route.post("/apps/{app}/envs/{env}/rotate_token", environment_rotate_token);
+    route.post("/apps/{app}/envs/{env}/pause", environment_pause);
+    route.get("/settings/profile", profile_show);
+    route.on(&[Method::PATCH, Method::PUT], "/settings/profile", profile_update);
+    route.post("/settings/profile/generate_mcp_token", profile_generate_token);
+    route.delete("/settings/profile/revoke_mcp_token", profile_revoke_token);
+    route.get("/settings/password", password_show);
+    route.on(&[Method::PATCH, Method::PUT], "/settings/password", password_update);
+    route.get("/settings/email", email_show);
+    route.on(&[Method::PATCH, Method::PUT], "/settings/email", email_update);
+    route.get("/settings/sessions", sessions_index);
+    route.get("/settings/appearance", appearance);
+    route.get("/settings/members", members_index);
+    route.post("/settings/members", members_create);
+    route.on(&[Method::PATCH, Method::PUT], "/settings/members/{id}", members_update);
+    route.delete("/settings/members/{id}", members_destroy);
+    route.post("/settings/members/{id}/transfer_ownership", members_transfer);
+    route.delete("/settings/invitations/{id}", invitation_destroy);
+    route.post("/settings/invitations/{id}/resend", invitation_resend);
 }
 
 pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> Response {

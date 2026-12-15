@@ -2,6 +2,7 @@
 name = "railwatch-server"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
@@ -50,7 +51,10 @@ croner = "4"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # Phase 3: the web app (control DB, auth, Inertia shell, assets, cable).
-omega.workspace = true
+laravel-rust.workspace = true
+matchit = "0.8"
+# The framework adapter exposes the custom session hook for Railwatch cookies.
+inertia-laravel-rust = { version = "0.1.2", default-features = false, features = ["axum"] }
 bcrypt = "0.19"
 subtle = "2"
 chacha20poly1305 = "0.11"

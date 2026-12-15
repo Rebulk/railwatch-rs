@@ -228,6 +228,8 @@ fn open_gives_the_desktop_opener_only_the_servers_own_links() {
         let o = Command::new("/usr/bin/script")
             .args(["-qec", &cmd, "/dev/null"])
             .env_clear()
+            // script(1) otherwise selects the account shell, which can be nologin on a build worker.
+            .env("SHELL", "/bin/sh")
             .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
             .env("HOME", &dir.0)
             .env("XDG_CONFIG_HOME", dir.0.join("config"))

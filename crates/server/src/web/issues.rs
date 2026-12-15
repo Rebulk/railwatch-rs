@@ -9,11 +9,10 @@
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::Path;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use laravel::routing::Router;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value, json};
 
@@ -25,18 +24,16 @@ use crate::control::Control;
 use crate::dashboard::rb;
 use crate::grouping::issue::{self, Actor, KINDS, MergeError, PRIORITIES, SPLIT_SAMPLE, STATUSES};
 
-type S = Arc<WebState>;
-
 /// IssuesController::BULK_LIMIT
 pub const BULK_LIMIT: usize = 200;
 
-pub fn routes() -> Router<S> {
-    Router::new()
-        .route("/issues", get(index))
-        .route("/issues/bulk", post(bulk))
-        .route("/issues/{id}", get(show).patch(update).put(update))
-        .route("/issues/{id}/merge_candidates", get(merge_candidates))
-        .route("/issues/{id}/comments", post(comment_create))
+pub fn routes(route: &mut Router) {
+    route.get("/issues", index);
+    route.post("/issues/bulk", bulk);
+    route.get("/issues/{id}", show);
+    route.on(&[Method::PATCH, Method::PUT], "/issues/{id}", update);
+    route.get("/issues/{id}/merge_candidates", merge_candidates);
+    route.post("/issues/{id}/comments", comment_create);
 }
 
 // ---------------------------------------------------------------------------

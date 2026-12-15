@@ -96,7 +96,7 @@ pub fn find_account(c: &rusqlite::Connection, user_id: i64, preferred: Option<i6
     .optional()
 }
 
-/// The request's session map, shared by the handler, omega (flash/errors)
+/// The request's session map, shared by the handler, Inertia (flash/errors)
 /// and the middleware that writes it back.
 #[derive(Clone, Default)]
 pub struct SessionHandle(pub Arc<Mutex<SessionData>>);
@@ -120,7 +120,7 @@ impl SessionHandle {
     }
 }
 
-impl omega::Session for SessionHandle {
+impl ::inertia::Session for SessionHandle {
     async fn get(&self, key: &str) -> Option<Value> {
         SessionHandle::get(self, key)
     }
@@ -129,6 +129,9 @@ impl omega::Session for SessionHandle {
     }
     async fn pull(&self, key: &str) -> Option<Value> {
         self.take(key)
+    }
+    async fn forget(&self, key: &str) {
+        self.take(key);
     }
 }
 
@@ -181,7 +184,7 @@ pub fn csrf_token(session: &SessionHandle) -> String {
     t
 }
 
-pub fn layer(router: Router<Arc<WebState>>, state: Arc<WebState>) -> Router<Arc<WebState>> {
+pub fn layer(router: Router, state: Arc<WebState>) -> Router {
     router.layer(axum::middleware::from_fn_with_state(state, middleware))
 }
 
@@ -272,6 +275,7 @@ async fn middleware(State(state): State<Arc<WebState>>, mut req: Request, next: 
     let browser_xsrf = cookies::get(&jar, XSRF_COOKIE).map(str::to_string);
 
     let outgoing = Outgoing::default();
+    req.extensions_mut().insert(state.clone());
     req.extensions_mut().insert(current.clone());
     req.extensions_mut().insert(session.clone());
     req.extensions_mut().insert(outgoing.clone());
@@ -330,6 +334,9 @@ async fn middleware(State(state): State<Arc<WebState>>, mut req: Request, next: 
         set.push(SetCookie { name: "XSRF-TOKEN", value: Some(token), permanent: false, http_only: false, secure });
     }
     let h = res.headers_mut();
+    if h.contains_key(::inertia::header::INERTIA) {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    }
     for c in set {
         h.append(header::SET_COOKIE, c.header(state.config.cookie_path()));
     }

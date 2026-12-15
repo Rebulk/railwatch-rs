@@ -100,7 +100,7 @@ async fn security_pocs() {
     let (tx, _rx) = followups::channel();
     let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx);
     let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).expect("web state"));
-    let app = web::router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let app = web::router(state).await.into_make_service_with_connect_info::<SocketAddr>();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

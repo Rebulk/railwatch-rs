@@ -10,28 +10,23 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::sync::Arc;
-
-use axum::Router;
 use axum::extract::{Path, RawQuery};
 use axum::response::Response;
-use axum::routing::{get, post};
+use laravel::routing::Router;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use super::WebState;
 use super::controllers::{guard, internal, not_found, require_account};
 use super::inertia::{Ctx, Redirect, t_json, t_json_opt};
 use super::params::Params;
 use crate::alerts::rules;
 
-type S = Arc<WebState>;
-
 /// Alert::STATUSES
 pub const STATUSES: [&str; 7] = ["pending", "delivering", "sent", "failed", "skipped", "collapsed", "summarized"];
 
-pub fn routes() -> Router<S> {
-    Router::new().route("/alerts", get(index)).route("/alerts/{id}/retry", post(retry))
+pub fn routes(route: &mut Router) {
+    route.get("/alerts", index);
+    route.post("/alerts/{id}/retry", retry);
 }
 
 /// `account_alerts` (scoped through the integration, so "Send test" alerts
