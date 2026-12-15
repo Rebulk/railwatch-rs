@@ -204,8 +204,8 @@ async fn the_client_commands_against_a_server_mounted_under_a_path() {
         cpu: Arc::new(tokio::sync::Semaphore::new(2)),
         disk: Default::default(),
     });
-    let web_state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).expect("web state"));
-    let app = web::mounted(web_state, http::router(state)).await.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let web_state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants).expect("web state"));
+    let app = web::mounted(web_state, http::router(state).await).await.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

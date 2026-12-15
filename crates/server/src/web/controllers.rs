@@ -18,6 +18,7 @@ use std::sync::Arc;
 use axum::extract::Path;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use laravel::db;
 use laravel::routing::Router;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -120,11 +121,25 @@ pub(crate) fn require_account(cx: &Ctx) -> Result<i64, Response> {
     }
 }
 
+#[laravel::model::model]
+struct Membership {
+    id: i64,
+    account_id: i64,
+    user_id: i64,
+    role: String,
+}
+
+impl Membership {
+    async fn role_for(account: i64, user: i64) -> laravel::Result<Option<String>> {
+        Ok(Self::query().filter(Self::account_id.eq(account) & Self::user_id.eq(user)).first().await?.map(|m| m.role))
+    }
+}
+
 /// `require_account_admin`: 403 unless owner/admin.
 pub(crate) async fn require_admin(cx: &Ctx) -> Result<i64, Response> {
     let account = require_account(cx)?;
     let user = cx.user_id();
-    let role = cx.state.db(move |c| c.with(|x| control::membership_role(x, account, user))).await.map_err(internal)?;
+    let role = Membership::role_for(account, user).await.map_err(internal)?;
     let role = cx.current.effective_role(role);
     if matches!(role.as_deref(), Some("owner" | "admin")) { Ok(account) } else { Err(StatusCode::FORBIDDEN.into_response()) }
 }
@@ -210,11 +225,9 @@ fn verify_token(cx: &Ctx, purpose: &str, token: &str, bind_for: impl Fn(i64) -> 
 
 /// The one user a signed token names (its leading id), and `column` of
 /// theirs to verify it against: never the whole users table.
-async fn token_user(cx: &Ctx, token: &str, column: &'static str) -> Option<(i64, String)> {
+async fn token_user(token: &str) -> Option<(i64, String)> {
     let id: i64 = token.split('.').next()?.parse().ok()?;
-    let sql = format!("SELECT {column} FROM users WHERE id = ?");
-    let value: Option<String> = cx.state.db(move |c| c.with(|x| x.query_row(&sql, [id], |r| r.get(0)).optional())).await.ok().flatten();
-    value.map(|v| (id, v))
+    control::User::find(id).await.ok().flatten().map(|user| (user.id, user.email))
 }
 
 /// What a password reset link is bound to: the password (bcrypt's salt,
@@ -253,7 +266,11 @@ async fn sign_in_create(cx: Ctx, p: Params) -> Response {
     let ua = cx.current.user_agent.clone();
     let ip = cx.current.ip.clone();
     // The bcrypt check runs with the control connection released (Control::sign_in).
-    let result = cx.state.db(move |c| c.sign_in(&email, &password, ua.as_deref(), Some(&ip))).await;
+    let found = match control::User::query().filter(control::User::email.eq(email_key.clone())).first().await {
+        Ok(found) => found,
+        Err(e) => return internal(e),
+    };
+    let result = cx.state.db(move |c| c.finish_sign_in(found, ua.as_deref(), Some(&ip), |digest| control::verify_password(&password, digest))).await;
     match result {
         Ok(Some(session)) => {
             cx.outgoing.sign_in(session);
@@ -361,9 +378,9 @@ async fn sign_up_create(cx: Ctx, p: Params) -> Response {
 }
 
 async fn send_verification(cx: &Ctx, user_id: i64) {
-    let Ok(Some(user)) = cx.state.db(move |c| c.with(|x| control::find_user(x, user_id))).await else { return };
+    let Ok(Some(user)) = control::User::find(user_id).await else { return };
     let sid = signed_token(cx, "email_verification", user.id, &user.email, 2 * 86_400);
-    mailer::deliver_later(cx.state.mailer.clone(), mailer::email_verification(&cx.state.config.pages_url(), &user.email, &sid));
+    mailer::deliver_later(cx.state.mailer.as_ref(), mailer::email_verification(&cx.state.config.pages_url(), &user.email, &sid)).await;
 }
 
 async fn session_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
@@ -374,7 +391,7 @@ async fn session_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
         return not_found();
     }
     let user = cx.user_id();
-    let deleted = cx.state.db(move |c| c.with(|x| x.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", params![id, user]))).await;
+    let deleted = super::identity::revoke_session(id, user).await;
     match deleted {
         Ok(0) => not_found(),
         Ok(_) => {
@@ -488,7 +505,7 @@ async fn destructive_authentication(cx: &Ctx, password: &str) -> bool {
 async fn email_verification_show(cx: Ctx, p: Params) -> Response {
     guard!(rate_limited(&cx, &cx.state.verification_limit, "/settings/email", "Too many verification attempts. Try again later."));
     let sid = p.s("sid");
-    let proven = match token_user(&cx, &sid, "email").await {
+    let proven = match token_user(&sid).await {
         Some((uid, email)) => verify_token(&cx, "email_verification", &sid, |id| (id == uid).then(|| email.clone())).map(|id| (id, email)),
         None => None,
     };
@@ -518,7 +535,7 @@ async fn password_reset_new(cx: Ctx) -> Response {
 
 async fn reset_user(cx: &Ctx, sid: &str) -> Option<control::User> {
     let id: i64 = sid.split('.').next()?.parse().ok()?;
-    let user = cx.state.db(move |c| c.with(|x| control::find_user(x, id))).await.ok().flatten()?;
+    let user = control::User::find(id).await.ok().flatten()?;
     verify_token(cx, "password_reset", sid, |tid| (tid == user.id).then(|| reset_bind(&user.password_digest, &user.email)))?;
     Some(user)
 }
@@ -556,7 +573,7 @@ async fn password_reset_create(cx: Ctx, p: Params) -> Response {
     match claimed {
         Ok(Some(u)) => {
             let sid = signed_token(&cx, "password_reset", u.id, &reset_bind(&u.password_digest, &u.email), 20 * 60);
-            mailer::deliver_later(cx.state.mailer.clone(), mailer::password_reset(&cx.state.config.pages_url(), &u.email, &sid));
+            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::password_reset(&cx.state.config.pages_url(), &u.email, &sid)).await;
         }
         Ok(None) => {}
         Err(e) => return internal(e),
@@ -570,11 +587,7 @@ async fn password_reset_update(cx: Ctx, p: Params) -> Response {
         return cx.redirect(Redirect::to("/identity/password_reset/new").alert("That password reset link is invalid"));
     };
     let (password, confirmation) = (p.s("password"), p.s("password_confirmation"));
-    let mut errors = Vec::new();
-    if confirmation != password {
-        errors.push(("password_confirmation".to_string(), "doesn't match Password".to_string()));
-    }
-    errors.extend(control::password_errors(&password));
+    let errors = control::validation::confirmed_password_errors(&password, &confirmation);
     if !errors.is_empty() {
         return cx.redirect(Redirect::to(format!("/identity/password_reset/edit?sid={sid}")).errors(errors));
     }
@@ -663,77 +676,80 @@ async fn invitation_show(cx: Ctx, Path(token): Path<String>) -> Response {
 async fn dashboard(cx: Ctx) -> Response {
     guard!(authenticate(&cx));
     let Some(account) = cx.current.account.clone() else { return cx.redirect(Redirect::to("/accounts/new")) };
+    let apps = match navigation_applications(account.id, true).await {
+        Ok(apps) if apps.is_empty() => return cx.redirect(Redirect::to("/apps/new")),
+        Ok(apps) => apps,
+        Err(e) => return internal(e),
+    };
+    let recent_issues = match dashboard_recent_issues(account.id).await {
+        Ok(issues) => issues,
+        Err(e) => return internal(e),
+    };
     let tenants = cx.state.config.tenants_dir();
     let enforce_quota = cx.state.config.enforce_quota;
-    let props = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let apps = navigation_applications(x, account.id)?;
-                if apps.is_empty() {
-                    return Ok(None);
-                }
-                let mut total = 0i64;
-                let mut overview = Vec::new();
-                for app in apps {
-                    let app_id = app["id"].as_i64().unwrap_or(0);
-                    let envs: Vec<Value> = x
-                        .prepare_cached(
-                            "SELECT id, name, slug, last_seen_at, paused_at IS NOT NULL, events_this_month FROM environments WHERE application_id = ? ORDER BY name",
-                        )?
-                        .query_map([app_id], |r| {
-                            let slug: String = r.get(2)?;
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, slug, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?, r.get::<_, i64>(5)?))
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                        .into_iter()
-                        .map(|(id, name, slug, seen, paused, events)| {
-                            total += events;
-                            let (sparkline, error_rate) = request_sparkline(&tenants, &slug);
-                            let open_issues = open_issue_count(x, id).unwrap_or(0);
-                            json!({"id": id, "name": name, "last_seen_at": t_json_opt(seen), "paused": paused, "open_issues": open_issues,
-                                   "events_this_month": events, "request_sparkline": sparkline, "error_rate": error_rate})
-                        })
-                        .collect();
-                    overview.push(json!({"id": app_id, "name": app["name"], "slug": app["slug"], "issue_prefix": app["issue_prefix"], "environments": envs}));
-                }
-                let recent_issues = dashboard_recent_issues(x, account.id)?;
-                Ok(Some(json!({
-                    "overview_apps": overview,
-                    "recent_issues": recent_issues,
-                    // quota: null when not enforced (self-hosted default), which the
-                    // dashboard renders as "no quota"; Rails always has a plan quota.
-                    "usage": {"events_this_month": total, "quota": if enforce_quota { Some(account.monthly_event_quota) } else { None }, "plan": account.plan},
-                })))
-            })
-        })
-        .await;
-    match props {
-        Ok(Some(p)) => cx.render("dashboard/index", p, None).await,
-        Ok(None) => cx.redirect(Redirect::to("/apps/new")),
+    // File reads can block. Both Laravel queries have already released
+    // their connections, and no writer lock is taken for the sparklines.
+    let result = tokio::task::spawn_blocking(move || {
+        let mut total = 0i64;
+        let mut overview = Vec::with_capacity(apps.len());
+        for app in &apps {
+            let envs: Vec<Value> = app
+                .environments
+                .iter()
+                .map(|env| {
+                    total += env.events_this_month;
+                    let (sparkline, error_rate) = request_sparkline(&tenants, &env.slug);
+                    json!({"id": env.id, "name": env.name, "last_seen_at": env.last_seen_at, "paused": env.paused, "open_issues": env.open_issues,
+                       "events_this_month": env.events_this_month, "request_sparkline": sparkline, "error_rate": error_rate})
+                })
+                .collect();
+            overview.push(json!({"id": app.id, "name": app.name, "slug": app.slug, "issue_prefix": app.issue_prefix, "environments": envs}));
+        }
+        let props = json!({
+            "overview_apps": overview,
+            "recent_issues": recent_issues,
+            // Self-hosted installations default to no quota.
+            "usage": {"events_this_month": total, "quota": if enforce_quota { Some(account.monthly_event_quota) } else { None }, "plan": account.plan},
+        });
+        (props, apps)
+    })
+    .await;
+    match result {
+        Ok((props, apps)) => cx.render_with_navigation("dashboard/index", props, None, Some(apps)).await,
         Err(e) => internal(e),
     }
 }
 
-/// DashboardController: `Issue.open.where(environment_id:).count`.
-fn open_issue_count(c: &rusqlite::Connection, environment_id: i64) -> rusqlite::Result<i64> {
-    c.prepare_cached("SELECT COUNT(*) FROM issues WHERE environment_id = ? AND status = 'open'")?.query_row([environment_id], |r| r.get(0))
-}
-
 /// DashboardController#index's recent_issues: the account's open issues,
 /// most recently seen first, 10 of them.
-fn dashboard_recent_issues(c: &rusqlite::Connection, account_id: i64) -> rusqlite::Result<Vec<Value>> {
-    c.prepare_cached(
-        "SELECT i.id, ap.issue_prefix || '-' || i.number, i.title, i.kind, i.last_seen_at, i.occurrences, ap.name, e.name
-         FROM issues i JOIN applications ap ON ap.id = i.application_id JOIN environments e ON e.id = i.environment_id
-         WHERE ap.account_id = ? AND i.status = 'open' ORDER BY i.last_seen_at DESC LIMIT 10",
-    )?
-    .query_map([account_id], |r| {
-        Ok(json!({"id": r.get::<_, i64>(0)?, "key": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)?,
-                  "last_seen_at": t_json_opt(r.get(4)?), "occurrences": r.get::<_, i64>(5)?,
-                  "application": r.get::<_, String>(6)?, "environment": r.get::<_, String>(7)?}))
-    })?
-    .collect()
+async fn dashboard_recent_issues(account_id: i64) -> laravel::Result<Vec<Value>> {
+    use laravel::db;
+    #[derive(db::FromRow)]
+    struct RecentIssue {
+        id: i64,
+        key: String,
+        title: String,
+        kind: String,
+        last_seen_at: Option<String>,
+        occurrences: i64,
+        application: String,
+        environment: String,
+    }
+    let issues = db::query!(
+        "SELECT i.id, ap.issue_prefix || '-' || i.number AS key, i.title, i.kind, i.last_seen_at, i.occurrences,
+                ap.name AS application, e.name AS environment
+         FROM issues i JOIN applications ap ON ap.id = i.application_id JOIN environments e ON e.id = i.environment_id AND e.application_id = ap.id
+         WHERE ap.account_id = {account_id} AND i.status = 'open' ORDER BY i.last_seen_at DESC LIMIT 10"
+    )
+    .select_as::<RecentIssue>()
+    .await?;
+    Ok(issues
+        .into_iter()
+        .map(|i| {
+            json!({"id": i.id, "key": i.key, "title": i.title, "kind": i.kind, "last_seen_at": t_json_opt(i.last_seen_at),
+               "occurrences": i.occurrences, "application": i.application, "environment": i.environment})
+        })
+        .collect())
 }
 
 /// DashboardController#environment_row's sparkline and error rate: the
@@ -806,7 +822,7 @@ async fn account_switch(cx: Ctx, Path(id): Path<i64>) -> Response {
     guard!(authenticate(&cx));
     guard!(refuse_proxied(&cx));
     let user = cx.user_id();
-    match cx.state.db(move |c| c.with(|x| control::membership_role(x, id, user))).await {
+    match Membership::role_for(id, user).await {
         Ok(Some(_)) => {
             cx.outgoing.set_account(Some(id));
             cx.redirect(Redirect::to("/dashboard"))
@@ -1012,8 +1028,10 @@ fn ensure_tenant(state: &WebState, slug: &str) {
     }
 }
 
+#[laravel::model::model(table = "applications")]
 struct App {
     id: i64,
+    account_id: i64,
     name: String,
     slug: String,
     issue_prefix: String,
@@ -1029,62 +1047,39 @@ impl App {
     }
 }
 
-async fn find_app(cx: &Ctx, account: i64, id: i64) -> Result<App, Response> {
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.query_row(
-                    "SELECT id, name, slug, issue_prefix, issues_count, repository_url, default_branch FROM applications WHERE id = ? AND account_id = ?",
-                    params![id, account],
-                    |r| {
-                        Ok(App {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            slug: r.get(2)?,
-                            issue_prefix: r.get(3)?,
-                            issues_count: r.get(4)?,
-                            repository_url: r.get(5)?,
-                            default_branch: r.get(6)?,
-                        })
-                    },
-                )
-                .optional()
-            })
-        })
-        .await;
-    match r {
-        Ok(Some(a)) => Ok(a),
-        Ok(None) => Err(not_found()),
-        Err(e) => Err(internal(e)),
-    }
+async fn find_app(account: i64, id: i64) -> Result<App, Response> {
+    App::query().filter(App::account_id.eq(account)).find(id).await.map_err(internal)?.ok_or_else(not_found)
 }
 
 async fn application_show(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_account(&cx));
-    let app = guard!(find_app(&cx, account, id).await);
-    let envs = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.prepare(
-                    "SELECT e.id, e.name, e.slug, e.token_prefix, e.last_seen_at, e.paused_at IS NOT NULL, e.events_this_month,
-                            (SELECT count(*) FROM deploys d WHERE d.environment_id = e.id)
-                     FROM environments e WHERE e.application_id = ? ORDER BY e.name",
-                )?
-                .query_map([id], |r| {
-                    Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "slug": r.get::<_, String>(2)?,
-                              "token_prefix": r.get::<_, String>(3)?, "last_seen_at": t_json_opt(r.get(4)?), "paused": r.get::<_, bool>(5)?,
-                              "events_this_month": r.get::<_, i64>(6)?, "deploys_count": r.get::<_, i64>(7)?, "open_issues": 0}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-            })
+    let app = guard!(find_app(account, id).await);
+    #[derive(db::FromRow)]
+    struct EnvironmentSummary {
+        id: i64,
+        name: String,
+        slug: String,
+        token_prefix: String,
+        last_seen_at: Option<String>,
+        paused: bool,
+        events_this_month: i64,
+        deploys_count: i64,
+    }
+    let rows = db::query!(
+        "SELECT e.id, e.name, e.slug, e.token_prefix, e.last_seen_at, e.paused_at IS NOT NULL AS paused, e.events_this_month,
+                (SELECT count(*) FROM deploys d WHERE d.environment_id = e.id) AS deploys_count
+         FROM environments e JOIN applications a ON a.id = e.application_id
+         WHERE e.application_id = {id} AND a.account_id = {account} ORDER BY e.name"
+    )
+    .select_as::<EnvironmentSummary>()
+    .await;
+    let envs: Vec<_> = guard!(rows.map_err(internal))
+        .into_iter()
+        .map(|e| {
+            json!({"id": e.id, "name": e.name, "slug": e.slug, "token_prefix": e.token_prefix, "last_seen_at": t_json_opt(e.last_seen_at),
+               "paused": e.paused, "events_this_month": e.events_this_month, "deploys_count": e.deploys_count, "open_issues": 0})
         })
-        .await;
-    let envs = match envs {
-        Ok(e) => e,
-        Err(e) => return internal(e),
-    };
+        .collect();
     // ApplicationsController#new_token: only on the page of its environment.
     let new_token = cx.flash_value("new_token").and_then(|t| {
         let env = t.get("environment_id")?.as_i64()?;
@@ -1095,14 +1090,14 @@ async fn application_show(cx: Ctx, Path(id): Path<i64>) -> Response {
 
 async fn application_edit(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_account(&cx));
-    let app = guard!(find_app(&cx, account, id).await);
+    let app = guard!(find_app(account, id).await);
     let auto = cx.current.account.as_ref().and_then(|a| a.auto_resolve_after_days);
     cx.render("applications/edit", json!({"application": app.props(), "auto_resolve_after_days": auto}), None).await
 }
 
 async fn application_update(cx: Ctx, Path(id): Path<i64>, p: Params) -> Response {
     let account = guard!(require_admin(&cx).await);
-    let app = guard!(find_app(&cx, account, id).await);
+    let app = guard!(find_app(account, id).await);
     let name = if p.has("name") { p.s("name") } else { app.name.clone() };
     let prefix = if p.has("issue_prefix") { p.s("issue_prefix") } else { app.issue_prefix.clone() };
     let repo = if p.has("repository_url") { p.presence("repository_url") } else { app.repository_url.clone() };
@@ -1139,7 +1134,7 @@ async fn application_update(cx: Ctx, Path(id): Path<i64>, p: Params) -> Response
 
 async fn application_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    guard!(find_app(&cx, account, id).await);
+    guard!(find_app(account, id).await);
     let slugs = cx
         .state
         .db(move |c| {
@@ -1166,14 +1161,14 @@ async fn application_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
 
 async fn environment_new(cx: Ctx, Path(app): Path<i64>) -> Response {
     let account = guard!(require_account(&cx));
-    let a = guard!(find_app(&cx, account, app).await);
+    let a = guard!(find_app(account, app).await);
     cx.render("environments/new", json!({"application": {"id": a.id, "name": a.name}}), None).await
 }
 
 async fn environment_create(cx: Ctx, Path(app): Path<i64>, p: Params) -> Response {
     let account = guard!(require_admin(&cx).await);
     guard!(provisioning(&cx));
-    guard!(find_app(&cx, account, app).await);
+    guard!(find_app(account, app).await);
     let name = p.s("name");
     match cx.state.db(move |c| c.tx(|tx| control::create_environment(tx, app, &name))).await {
         Ok((env, token)) => {
@@ -1195,32 +1190,21 @@ async fn environment_create(cx: Ctx, Path(app): Path<i64>, p: Params) -> Respons
 }
 
 /// The environment of an application of the current account.
-async fn find_env(cx: &Ctx, account: i64, app: i64, id: i64) -> Result<(String, bool), Response> {
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.query_row(
-                    "SELECT e.slug, e.paused_at IS NOT NULL FROM environments e JOIN applications a ON a.id = e.application_id
-                     WHERE e.id = ? AND e.application_id = ? AND a.account_id = ?",
-                    params![id, app, account],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-            })
-        })
-        .await;
-    match r {
-        Ok(Some(e)) => Ok(e),
-        Ok(None) => Err(not_found()),
-        Err(e) => Err(internal(e)),
-    }
+async fn find_env(account: i64, app: i64, id: i64) -> Result<(String, bool), Response> {
+    db::query!(
+        "SELECT e.slug, e.paused_at IS NOT NULL FROM environments e JOIN applications a ON a.id = e.application_id
+         WHERE e.id = {id} AND e.application_id = {app} AND a.account_id = {account}"
+    )
+    .select_one_as::<(String, bool)>()
+    .await
+    .map_err(internal)?
+    .ok_or_else(not_found)
 }
 
 async fn environment_edit(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_account(&cx));
-    let a = guard!(find_app(&cx, account, app).await);
-    let (slug, _) = guard!(find_env(&cx, account, app, id).await);
+    let a = guard!(find_app(account, app).await);
+    let (slug, _) = guard!(find_env(account, app, id).await);
     let env = cx
         .state
         .db(move |c| {
@@ -1282,7 +1266,7 @@ fn silent_servers(state: &WebState, slug: &str, expected: &[String]) -> Vec<Stri
 
 async fn environment_update(cx: Ctx, Path((app, id)): Path<(i64, i64)>, p: Params) -> Response {
     let account = guard!(require_admin(&cx).await);
-    guard!(find_env(&cx, account, app, id).await);
+    guard!(find_env(account, app, id).await);
     let name = p.has("name").then(|| p.s("name"));
     // normalize_expected_servers: a textarea string or an array.
     let servers = p.get("expected_servers").map(|v| {
@@ -1332,7 +1316,7 @@ async fn environment_update(cx: Ctx, Path((app, id)): Path<(i64, i64)>, p: Param
 
 async fn environment_destroy(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    let (slug, _) = guard!(find_env(&cx, account, app, id).await);
+    let (slug, _) = guard!(find_env(account, app, id).await);
     let r = cx
         .state
         .db(move |c| {
@@ -1354,7 +1338,7 @@ async fn environment_destroy(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Resp
 
 async fn environment_rotate_token(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    guard!(find_env(&cx, account, app, id).await);
+    guard!(find_env(account, app, id).await);
     match cx.state.db(move |c| c.with(|x| control::rotate_token(x, id))).await {
         Ok(token) => cx.redirect(
             Redirect::to(format!("/apps/{app}"))
@@ -1367,7 +1351,7 @@ async fn environment_rotate_token(cx: Ctx, Path((app, id)): Path<(i64, i64)>) ->
 
 async fn environment_pause(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    let (_, paused) = guard!(find_env(&cx, account, app, id).await);
+    let (_, paused) = guard!(find_env(account, app, id).await);
     let r = cx
         .state
         .db(move |c| {
@@ -1393,7 +1377,6 @@ async fn appearance(cx: Ctx) -> Response {
     cx.render("settings/appearance", json!({}), None).await
 }
 
-const EDITORS: [&str; 7] = ["github", "gitlab", "vscode", "cursor", "zed", "rubymine", "textmate"];
 const EXPIRY_CHOICES: [&str; 5] = ["0", "7", "30", "90", "365"];
 
 async fn profile_show(cx: Ctx) -> Response {
@@ -1476,10 +1459,7 @@ async fn profile_update(cx: Ctx, p: Params) -> Response {
     let editor = if p.has("editor") { p.s("editor") } else { user.editor.clone() };
     let root = if p.has("editor_root") { p.presence("editor_root") } else { user.editor_root.clone() };
     let digest = if p.has("weekly_digest") { p.bool("weekly_digest").unwrap_or(false) } else { user.weekly_digest };
-    let mut errors = control::name_errors(&name);
-    if !EDITORS.contains(&editor.as_str()) {
-        errors.push(("editor".to_string(), "is not included in the list".to_string()));
-    }
+    let errors = control::validation::profile_errors(&name, &editor);
     if !errors.is_empty() {
         return cx.redirect(Redirect::to("/settings/profile").errors(errors));
     }
@@ -1649,10 +1629,7 @@ async fn password_update(cx: Ctx, p: Params) -> Response {
     if !control::verify_password(&challenge, &user.password_digest) {
         errors.push(("password_challenge".to_string(), "is invalid".to_string()));
     }
-    if confirmation != password {
-        errors.push(("password_confirmation".to_string(), "doesn't match Password".to_string()));
-    }
-    errors.extend(control::password_errors(&password));
+    errors.extend(control::validation::confirmed_password_errors(&password, &confirmation));
     if !errors.is_empty() {
         return cx.redirect(Redirect::to("/settings/password").errors(errors));
     }
@@ -1680,11 +1657,7 @@ async fn email_update(cx: Ctx, p: Params) -> Response {
     if !control::verify_password(&p.s("password_challenge"), &user.password_digest) {
         errors.push(("password_challenge".to_string(), "is invalid".to_string()));
     }
-    if email.is_empty() {
-        errors.push(("email".to_string(), "can't be blank".to_string()));
-    } else if !control::valid_email(&email) {
-        errors.push(("email".to_string(), "is invalid".to_string()));
-    }
+    errors.extend(control::validation::email_errors(&email));
     if !errors.is_empty() {
         return cx.redirect(Redirect::to("/settings/email").errors(errors));
     }
@@ -1704,7 +1677,7 @@ async fn email_update(cx: Ctx, p: Params) -> Response {
         Ok(false) => cx.redirect(Redirect::to("/settings/email").error("password_challenge", "is invalid")),
         Ok(true) => {
             // The old address hears about it, so a change it did not make is noticed.
-            mailer::deliver_later(cx.state.mailer.clone(), mailer::email_changed(&user.email, &new_email));
+            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::email_changed(&user.email, &new_email)).await;
             send_verification(&cx, uid).await;
             cx.redirect(Redirect::to("/settings/email").notice("Your email has been changed"))
         }
@@ -1719,66 +1692,63 @@ async fn sessions_index(cx: Ctx) -> Response {
     guard!(authenticate(&cx));
     let uid = cx.user_id();
     let only = own_session_only(&cx);
-    let sessions = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.prepare(
-                    "SELECT id, user_agent, ip_address, created_at FROM sessions WHERE user_id = ?1 AND (?2 IS NULL OR id = ?2) ORDER BY created_at DESC",
-                )?
-                .query_map(params![uid, only], |r| {
-                    Ok(json!({"id": r.get::<_, i64>(0)?, "user_agent": r.get::<_, Option<String>>(1)?,
-                                  "ip_address": r.get::<_, Option<String>>(2)?, "created_at": t_json(&r.get::<_, String>(3)?)}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-            })
-        })
-        .await;
-    match sessions {
-        Ok(s) => cx.render("settings/sessions/index", json!({"sessions": s}), None).await,
-        Err(e) => internal(e),
+    #[derive(db::FromRow)]
+    struct SessionSummary {
+        id: i64,
+        user_agent: Option<String>,
+        ip_address: Option<String>,
+        created_at: String,
     }
+    let rows = db::query!(
+        "SELECT id, user_agent, ip_address, created_at FROM sessions
+         WHERE user_id = {uid} AND ({only} IS NULL OR id = {only}) ORDER BY created_at DESC"
+    )
+    .select_as::<SessionSummary>()
+    .await;
+    let sessions: Vec<_> = guard!(rows.map_err(internal))
+        .into_iter()
+        .map(|s| json!({"id": s.id, "user_agent": s.user_agent, "ip_address": s.ip_address, "created_at": t_json(&s.created_at)}))
+        .collect();
+    cx.render("settings/sessions/index", json!({"sessions": sessions}), None).await
 }
 
 async fn members_index(cx: Ctx) -> Response {
     let account = guard!(require_account(&cx));
     let uid = cx.user_id();
-    let proxy_role = cx.current.proxy_role.clone();
-    let data = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let members: Vec<Value> = x
-                    .prepare("SELECT m.id, u.name, u.email, m.role, m.user_id FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.account_id = ? ORDER BY m.id")?
-                    .query_map([account], |r| {
-                        Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "email": r.get::<_, String>(2)?,
-                                  "role": r.get::<_, String>(3)?, "user_id": r.get::<_, i64>(4)?}))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                let invitations: Vec<Value> = x
-                    .prepare("SELECT id, email, role, expires_at FROM invitations WHERE account_id = ? AND accepted_at IS NULL AND expires_at > ? ORDER BY created_at")?
-                    .query_map(params![account, now_db()], |r| {
-                        Ok(json!({"id": r.get::<_, i64>(0)?, "email": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?,
-                                  "expires_at": t_json(&r.get::<_, String>(3)?)}))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                let owner = proxy_role.is_none() && control::membership_role(x, account, uid)?.as_deref() == Some("owner");
-                Ok((members, invitations, owner))
-            })
-        })
-        .await;
-    match data {
-        Ok((members, invitations, owner)) => {
-            cx.render(
-                "settings/members/index",
-                json!({"members": members, "invitations": invitations, "roles": control::ROLES,
-                       "ownership": {"current_user_id": uid, "can_transfer": owner, "can_delete_account": owner}}),
-                None,
-            )
-            .await
-        }
-        Err(e) => internal(e),
+    #[derive(db::FromRow, serde::Serialize)]
+    struct Member {
+        id: i64,
+        name: String,
+        email: String,
+        role: String,
+        user_id: i64,
     }
+    let members = db::query!(
+        "SELECT m.id, u.name, u.email, m.role, m.user_id FROM memberships m JOIN users u ON u.id = m.user_id
+         WHERE m.account_id = {account} ORDER BY m.id"
+    )
+    .select_as::<Member>()
+    .await;
+    let members = guard!(members.map_err(internal));
+    let owner = !cx.current.is_proxied() && members.iter().any(|m| m.user_id == uid && m.role == "owner");
+    let now = now_db();
+    let invitations = db::query!(
+        "SELECT id, email, role, expires_at FROM invitations
+         WHERE account_id = {account} AND accepted_at IS NULL AND expires_at > {now} ORDER BY created_at"
+    )
+    .select_as::<(i64, String, String, String)>()
+    .await;
+    let invitations: Vec<_> = guard!(invitations.map_err(internal))
+        .into_iter()
+        .map(|(id, email, role, expires)| json!({"id": id, "email": email, "role": role, "expires_at": t_json(&expires)}))
+        .collect();
+    cx.render(
+        "settings/members/index",
+        json!({"members": members, "invitations": invitations, "roles": control::ROLES,
+               "ownership": {"current_user_id": uid, "can_transfer": owner, "can_delete_account": owner}}),
+        None,
+    )
+    .await
 }
 
 async fn members_create(cx: Ctx, p: Params) -> Response {
@@ -1809,7 +1779,7 @@ async fn members_create(cx: Ctx, p: Params) -> Response {
     match r {
         Ok(Out::Invited(inv)) => {
             let user = cx.current.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
-            mailer::deliver_later(cx.state.mailer.clone(), mailer::invite(&cx.state.config.pages_url(), &email, &user, &account_name, &inv.token));
+            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::invite(&cx.state.config.pages_url(), &email, &user, &account_name, &inv.token)).await;
             cx.redirect(Redirect::to("/settings/members").notice(format!("Invitation sent to {email}")))
         }
         Ok(Out::Invalid(e)) => cx.redirect(Redirect::to("/settings/members").errors(e)),
@@ -1920,9 +1890,15 @@ async fn members_transfer(cx: Ctx, Path(id): Path<i64>) -> Response {
     }
 }
 
+#[laravel::model::model(table = "invitations", connection = "control_writes")]
+struct Invitation {
+    id: i64,
+    account_id: i64,
+}
+
 async fn invitation_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    match cx.state.db(move |c| c.with(|x| x.execute("DELETE FROM invitations WHERE id = ? AND account_id = ?", params![id, account]))).await {
+    match Invitation::query().filter(Invitation::id.eq(id) & Invitation::account_id.eq(account)).delete().await {
         Ok(0) => not_found(),
         Ok(_) => cx.redirect(Redirect::to("/settings/members").notice("Invitation withdrawn")),
         Err(e) => internal(e),
@@ -1934,34 +1910,24 @@ async fn invitation_resend(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
     guard!(invitations_limited(&cx, account));
     let token = control::base58(32);
-    let t = token.clone();
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let email: Option<String> = x
-                    .query_row(
-                        "SELECT email FROM invitations WHERE id = ? AND account_id = ? AND accepted_at IS NULL AND expires_at > ?",
-                        params![id, account, now_db()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if email.is_some() {
-                    let expires = crate::time::quoted_date_micros(crate::time::now_micros() + 7 * 86_400_000_000);
-                    x.execute(
-                        "UPDATE invitations SET token_digest = ?, expires_at = ?, updated_at = ? WHERE id = ?",
-                        params![control::digest(&t), expires, now_db(), id],
-                    )?;
-                }
-                Ok(email)
-            })
-        })
-        .await;
+    let writer = guard!(db::connection("control_writes").map_err(internal));
+    let digest = control::digest(&token);
+    let now = now_db();
+    let expires = crate::time::quoted_date_micros(crate::time::now_micros() + 7 * 86_400_000_000);
+    // Only send mail for a still-pending invitation whose token we rotated.
+    let r = db::query!(
+        writer,
+        "UPDATE invitations SET token_digest = {digest}, expires_at = {expires}, updated_at = {now}
+         WHERE id = {id} AND account_id = {account} AND accepted_at IS NULL AND expires_at > {now}
+         RETURNING email"
+    )
+    .scalar::<String>()
+    .await;
     match r {
         Ok(Some(email)) => {
             let inviter = cx.current.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
             let account_name = cx.current.account.as_ref().map(|a| a.name.clone()).unwrap_or_default();
-            mailer::deliver_later(cx.state.mailer.clone(), mailer::invite(&cx.state.config.pages_url(), &email, &inviter, &account_name, &token));
+            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::invite(&cx.state.config.pages_url(), &email, &inviter, &account_name, &token)).await;
             cx.redirect(Redirect::to("/settings/members").notice("Invitation resent"))
         }
         Ok(None) => not_found(),
@@ -1974,8 +1940,8 @@ mod tests {
     use super::*;
     use crate::control::{Control, create_account, create_environment, insert_application, insert_user, test_password};
 
-    #[test]
-    fn dashboard_counts_and_lists_only_open_issues_of_the_account() {
+    #[tokio::test]
+    async fn dashboard_counts_and_lists_only_open_issues_of_the_account() {
         let dir = std::env::temp_dir().join(format!("rw-dash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = Control::open(&dir.join("control.sqlite3")).unwrap();
@@ -1997,8 +1963,47 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(c.with(|x| open_issue_count(x, env)).unwrap(), 2);
-        let recent = c.with(|x| dashboard_recent_issues(x, account)).unwrap();
+        c.tx(|tx| insert_application(tx, account, "Archive", "archive", "OLD", None, "main")).unwrap();
+        let (dev, _) = c.tx(|tx| create_environment(tx, app, "dev")).unwrap();
+        c.with(|x| {
+            x.execute(
+                "UPDATE environments SET events_this_month = 9, last_seen_at = '2026-10-14 03:09:00.123456', paused_at = '2026-10-14 03:10:00' WHERE id = ?",
+                [dev],
+            )
+        })
+        .unwrap();
+        let (apps, recent) = c
+            .application()
+            .scope(async || {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let reads = Arc::new(AtomicUsize::new(0));
+                let seen = reads.clone();
+                laravel::db::listen(move |query| {
+                    if query.read {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                let apps = navigation_applications(account, true).await.unwrap();
+                let recent = dashboard_recent_issues(account).await.unwrap();
+                assert_eq!(reads.load(Ordering::Relaxed), 2, "one overview and one recent-issues query, independent of environment count");
+                let sidebar = navigation_applications(account, false).await.unwrap();
+                assert_eq!(serde_json::to_value(&apps).unwrap(), serde_json::to_value(&sidebar).unwrap());
+                (apps, recent)
+            })
+            .await;
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Archive");
+        assert!(apps[0].environments.is_empty());
+        let envs = &apps[1].environments;
+        assert_eq!(envs.len(), 2);
+        assert_eq!((envs[0].id, envs[0].events_this_month, envs[0].open_issues), (dev, 9, 0));
+        assert_eq!(
+            serde_json::to_value(&envs[0]).unwrap(),
+            json!({
+                "id": dev, "name": "dev", "slug": envs[0].slug, "last_seen_at": "2026-10-14T03:09:00.123Z", "paused": true,
+            })
+        );
+        assert_eq!((envs[1].id, envs[1].open_issues), (env, 2));
         let keys: Vec<&str> = recent.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(keys, ["SHOP-2", "SHOP-1"], "open only, this account only, latest first");
         assert_eq!((recent[0]["application"].as_str(), recent[0]["environment"].as_str()), (Some("Shop"), Some("production")));

@@ -11,7 +11,7 @@
 //! - Off unless the file is configured, readable and at least 32 bytes
 //!   (config::read_proxy_secret refuses to start otherwise). Off, the header
 //!   is ignored outright: a forged one on a normal install does nothing.
-//! - On, `layer` checks every request before any route sees it: a valid
+//! - On, `VerifyProxy` checks every request before any route sees it: a valid
 //!   header becomes `Proxied` for the session middleware and the cable
 //!   handshake; a header present but invalid is a 401, never a quiet fall
 //!   back to the cookie session. The header is removed from the request
@@ -45,12 +45,10 @@
 //!
 //! The proxy must drop any copy of the header the browser sent.
 
-use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use laravel::http::{Middleware, Next, Request, Response};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
@@ -123,21 +121,25 @@ pub fn verify(secret: &[u8], value: &str, now: i64) -> Result<Claims, &'static s
 
 /// Around every route of the web router. With proxy auth off this only
 /// removes the header; on, it verifies it first (see the module docs).
-pub async fn layer(state: axum::extract::State<std::sync::Arc<super::WebState>>, mut req: Request, next: Next) -> Response {
-    let value = req.headers_mut().remove(HEADER);
-    let (Some(secret), Some(value)) = (state.config.trusted_proxy_secret.as_deref(), value) else {
-        return next.run(req).await;
-    };
-    let now = crate::time::now_micros().div_euclid(1_000_000);
-    match value.to_str().map_err(|_| "not ASCII").and_then(|v| verify(secret, v, now)) {
-        Ok(c) => {
-            req.extensions_mut().insert(Proxied(c));
-            next.run(req).await
+pub struct VerifyProxy;
+
+impl Middleware for VerifyProxy {
+    async fn handle(&self, mut req: Request, next: Next) -> laravel::Result<Response> {
+        let value = req.headers_mut().remove(HEADER);
+        let state = req.extension::<std::sync::Arc<super::WebState>>().expect("web state");
+        if let (Some(secret), Some(value)) = (state.config.trusted_proxy_secret.as_deref(), value) {
+            let now = crate::time::now_micros().div_euclid(1_000_000);
+            match value.to_str().map_err(|_| "not ASCII").and_then(|v| verify(secret, v, now)) {
+                Ok(c) => {
+                    req.extensions_mut().insert(Proxied(c));
+                }
+                Err(why) => {
+                    tracing::warn!(why, path = req.uri().path(), "trusted proxy header refused");
+                    return Ok(Response::new((StatusCode::UNAUTHORIZED, "Unauthorized: X-Railwatch-Proxy-Auth did not verify")));
+                }
+            }
         }
-        Err(why) => {
-            tracing::warn!(why, path = req.uri().path(), "trusted proxy header refused");
-            (StatusCode::UNAUTHORIZED, "Unauthorized: X-Railwatch-Proxy-Auth did not verify").into_response()
-        }
+        Ok(next.run(req).await)
     }
 }
 

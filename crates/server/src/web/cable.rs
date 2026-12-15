@@ -30,14 +30,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::http::HeaderMap;
-use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use rusqlite::params;
+use laravel::auth::{Authenticatable, RequestGuard};
+use laravel::axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use laravel::axum::response::Response;
+use laravel::broadcast::Broadcast;
+use laravel::container::{Inject, Registrar};
+use laravel::event::{Dispatcher, Event};
+use laravel::http::Request;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 
 use super::WebState;
 use super::cookies;
@@ -52,76 +54,175 @@ pub const MAX_SUBSCRIPTIONS: usize = 16;
 pub const THROTTLE: Duration = Duration::from_secs(2);
 const PING_EVERY: Duration = Duration::from_secs(3);
 
-/// The in-process pub/sub (Solid Cable's role; one process here).
-#[derive(Clone)]
-pub struct Hub {
-    tx: broadcast::Sender<(i64, Arc<str>)>,
-    last: Arc<Mutex<HashMap<i64, Instant>>>,
+/// The same private Laravel broadcast feeds Action Cable in this process.
+/// Only public fields are sent to clients. The environment is a routing key.
+#[derive(Event)]
+#[event(broadcast(private = "environment_{env_id}", name = "ingested", immediately))]
+struct Ingested {
+    env_id: i64,
+    pub at: String,
+    pub counts: serde_json::Map<String, Value>,
 }
 
-impl Default for Hub {
-    fn default() -> Self {
-        Self::new()
+pub(super) fn register(services: &mut Registrar) {
+    services.instance(Hub::default());
+}
+
+pub(super) fn events(events: &mut Dispatcher, _: &laravel::config::Config) {
+    events.listen(publish);
+}
+
+type Update = (u64, Arc<Value>);
+
+/// Laravel's built-in Reverb transport speaks Pusher. This local listener
+/// shares one payload among the authorized Action Cable subscriptions for
+/// the environment, without waking sockets that watch other environments.
+async fn publish(event: Event<Ingested>, hub: Inject<Hub>) -> laravel::Result<()> {
+    let mut payload = event.broadcast_with()?;
+    payload["event"] = json!(event.broadcast_as());
+    let message = Arc::new(payload);
+    let channels = hub.channels.lock().unwrap();
+    if let Some(subscribers) = channels.subscribers.get(&event.env_id) {
+        for (&key, tx) in subscribers {
+            // A slow or disconnected browser must not block ingest. These
+            // are refresh hints, so it can pick up the next one.
+            let _ = tx.try_send((key, message.clone()));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Channels {
+    subscribers: HashMap<i64, HashMap<u64, mpsc::Sender<Update>>>,
+    last: HashMap<i64, Instant>,
+    next: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Hub {
+    channels: Mutex<Channels>,
+}
+
+/// Each subscribe gets a fresh key so a queued message can never be routed
+/// to a replacement subscription, even for the same client identifier.
+struct Subscription<'a> {
+    hub: &'a Hub,
+    env: i64,
+    key: u64,
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        let mut channels = self.hub.channels.lock().unwrap();
+        if let Some(subscribers) = channels.subscribers.get_mut(&self.env) {
+            subscribers.remove(&self.key);
+            if subscribers.is_empty() {
+                channels.subscribers.remove(&self.env);
+                channels.last.remove(&self.env);
+            }
+        }
     }
 }
 
 impl Hub {
-    pub fn new() -> Hub {
-        Hub { tx: broadcast::channel(1024).0, last: Default::default() }
+    fn subscribe(&self, env: i64, tx: &mpsc::Sender<Update>) -> Subscription<'_> {
+        let mut channels = self.channels.lock().unwrap();
+        let key = channels.next;
+        channels.next += 1;
+        channels.subscribers.entry(env).or_default().insert(key, tx.clone());
+        Subscription { hub: self, env, key }
     }
 
-    /// Ingest::Batch#broadcast_live: throttled per environment; true when
-    /// it was sent.
-    pub fn ingested(&self, env_id: i64, counts: &[(String, i64)]) -> bool {
-        let now = Instant::now();
+    /// Skip all serialization and framework dispatch on the hot path when
+    /// nobody watches this environment or its throttle window is still open.
+    pub(crate) async fn ingested(&self, app: &laravel::Application, env_id: i64, counts: &[(String, i64)]) -> laravel::Result<bool> {
         {
-            let mut last = self.last.lock().unwrap();
-            if last.get(&env_id).is_some_and(|t| now.duration_since(*t) < THROTTLE) {
-                return false;
+            let mut channels = self.channels.lock().unwrap();
+            let now = Instant::now();
+            if !channels.subscribers.contains_key(&env_id) || channels.last.get(&env_id).is_some_and(|t| now.duration_since(*t) < THROTTLE) {
+                return Ok(false);
             }
-            last.insert(env_id, now);
+            channels.last.insert(env_id, now);
         }
-        let mut c = serde_json::Map::new();
-        for (k, n) in counts {
-            c.insert(k.clone(), json!(n));
-        }
+        let counts = counts.iter().map(|(key, count)| (key.clone(), json!(count))).collect();
         let at = crate::time::iso8601(crate::time::now_micros().div_euclid(1_000_000));
-        let msg = json!({"event": "ingested", "at": at, "counts": c}).to_string();
-        // No subscriber is not an error.
-        let _ = self.tx.send((env_id, msg.into()));
-        true
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<(i64, Arc<str>)> {
-        self.tx.subscribe()
+        app.scope(async || Ingested { env_id, counts, at }.dispatch().await).await?;
+        Ok(true)
     }
 }
 
-pub async fn upgrade(
-    State(state): State<Arc<WebState>>,
-    proxied: Option<axum::Extension<super::proxy_auth::Proxied>>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let jar = cookies::parse(&headers);
-    let session_cookie: Option<String> = cookies::get(&jar, cookies::SESSION_TOKEN).and_then(|c| state.keys.verify(cookies::SESSION_TOKEN, c));
-    let origin_ok = super::session::same_origin(&headers);
-    // Verified (and the header removed) by proxy_auth::layer.
-    let proxied = proxied.map(|axum::Extension(p)| p.0);
-    // (session, user, the one account a proxied connection may watch)
-    let user = match (origin_ok, proxied, session_cookie) {
-        (true, Some(claims), _) => {
-            state.db(move |c| c.tx(|tx| super::proxy_auth::resolve(tx, &claims))).await.ok().map(|(s, u, account)| (s.id, u.id, Some(account)))
+/// Retain just the IDs needed to authorize the connection, including the
+/// required account for a trusted proxy.
+#[derive(Clone, Copy)]
+struct Viewer {
+    session_id: i64,
+    user_id: i64,
+    only: Option<i64>,
+}
+
+impl Authenticatable for Viewer {
+    type Id = i64;
+
+    fn auth_id(&self) -> i64 {
+        self.user_id
+    }
+    fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> {
+        None
+    }
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+struct CableGuard;
+
+impl RequestGuard for CableGuard {
+    type User = Viewer;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<Viewer>> {
+        if !super::session::same_origin(request.headers()) {
+            return Ok(None);
         }
-        (true, None, Some(cookie)) => {
-            state.db(move |c| c.with(|x| crate::control::find_session_by_cookie(x, &cookie))).await.ok().flatten().map(|s| (s.id, s.user_id, None))
+        let state = request.extension::<Arc<WebState>>().expect("web state");
+        if let Some(super::proxy_auth::Proxied(claims)) = request.extension::<super::proxy_auth::Proxied>().cloned() {
+            // Resolve the signed role and bound account in the same transaction
+            // as the dashboard. Never fall back to a cookie for proxy requests.
+            return Ok(state
+                .db(move |control| {
+                    control.tx(|tx| super::proxy_auth::resolve(tx, &claims)).ok().map(|(s, u, account)| Viewer {
+                        session_id: s.id,
+                        user_id: u.id,
+                        only: Some(account),
+                    })
+                })
+                .await);
         }
-        _ => None,
-    };
+        let jar = cookies::parse(request.headers());
+        let cookie = cookies::get(&jar, cookies::SESSION_TOKEN).and_then(|c| state.keys.verify(cookies::SESSION_TOKEN, c));
+        let Some((session_id, given)) = cookie.as_deref().and_then(crate::control::session_parts) else { return Ok(None) };
+        let Some(row) = laravel::db::query!("SELECT token, user_id FROM sessions WHERE id = {session_id}").select_one().await? else {
+            return Ok(None);
+        };
+        let stored: Option<String> = row.try_get("token")?;
+        if !crate::control::session_matches(stored.as_deref(), given) {
+            return Ok(None);
+        }
+        Ok(Some(Viewer { session_id, user_id: row.try_get("user_id")?, only: None }))
+    }
+}
+
+pub(super) async fn upgrade(hub: Inject<Hub>, ws: WebSocketUpgrade, request: Request) -> Response {
+    let state = request.extension::<Arc<WebState>>().expect("web state");
+    let app = state.control.application().clone();
+    let user = CableGuard.user(&request).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "cable session lookup failed");
+        None
+    });
     ws.protocols(["actioncable-v1-json"])
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run(socket, state, user))
+        .on_upgrade(move |socket| run(socket, app, hub, user))
 }
 
 fn text(v: Value) -> Message {
@@ -129,24 +230,26 @@ fn text(v: Value) -> Message {
 }
 
 /// EnvironmentChannel#authorized?, within `only` (a proxied connection's account).
-fn authorized(state: &WebState, session_id: i64, user_id: i64, only: Option<i64>, env_id: i64) -> bool {
-    state
-        .control
-        .with(|x| {
-            x.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND user_id = ?2)
-                    AND EXISTS (SELECT 1 FROM environments e JOIN applications ap ON ap.id = e.application_id
-                                JOIN memberships m ON m.account_id = ap.account_id WHERE e.id = ?3 AND m.user_id = ?2 AND (?4 IS NULL OR ap.account_id = ?4))",
-                params![session_id, user_id, env_id, only],
-                |r| r.get::<_, bool>(0),
-            )
-        })
-        .unwrap_or(false)
+async fn authorized(app: &laravel::Application, session_id: i64, user_id: i64, only: Option<i64>, env_id: i64) -> bool {
+    // The upgrade outlives the request. Use a fresh application scope for
+    // each check so a long-lived connection sees session and membership changes.
+    app.scope(async || {
+        laravel::db::query!(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = {session_id} AND user_id = {user_id})
+                  AND EXISTS (SELECT 1 FROM environments e JOIN applications ap ON ap.id = e.application_id
+                              JOIN memberships m ON m.account_id = ap.account_id
+                              WHERE e.id = {env_id} AND m.user_id = {user_id} AND ({only} IS NULL OR ap.account_id = {only}))"
+        )
+        .scalar::<bool>()
+        .await
+    })
+    .await
+    .is_ok_and(|authorized| authorized == Some(true))
 }
 
-async fn run(socket: WebSocket, state: Arc<WebState>, user: Option<(i64, i64, Option<i64>)>) {
+async fn run(socket: WebSocket, app: laravel::Application, hub: Inject<Hub>, user: Option<Viewer>) {
     let (mut tx, mut rx) = socket.split();
-    let Some((session_id, user_id, only)) = user else {
+    let Some(Viewer { session_id, user_id, only }) = user else {
         let _ = tx.send(text(json!({"type": "disconnect", "reason": "unauthorized", "reconnect": false}))).await;
         let _ = tx.close().await;
         return;
@@ -154,9 +257,8 @@ async fn run(socket: WebSocket, state: Arc<WebState>, user: Option<(i64, i64, Op
     if tx.send(text(json!({"type": "welcome"}))).await.is_err() {
         return;
     }
-    let mut events = state.cable.subscribe();
-    // identifier string -> environment id
-    let mut subs: HashMap<String, i64> = HashMap::new();
+    let (updates, mut events) = mpsc::channel(1024);
+    let mut subs: HashMap<String, Subscription<'_>> = HashMap::new();
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -179,14 +281,13 @@ async fn run(socket: WebSocket, state: Arc<WebState>, user: Option<(i64, i64, Op
                         let env = (id["channel"] == "EnvironmentChannel")
                             .then(|| id["id"].as_i64().or_else(|| id["id"].as_str().and_then(|s| s.parse().ok())))
                             .flatten();
-                        let st = state.clone();
                         let room = identifier.len() <= MAX_IDENTIFIER_BYTES && (subs.len() < MAX_SUBSCRIPTIONS || subs.contains_key(&identifier));
                         let ok = match env.filter(|_| room) {
-                            Some(e) => tokio::task::spawn_blocking(move || authorized(&st, session_id, user_id, only, e)).await.unwrap_or(false),
+                            Some(e) => authorized(&app, session_id, user_id, only, e).await,
                             None => false,
                         };
                         let reply = if ok {
-                            subs.insert(identifier.clone(), env.expect("checked"));
+                            subs.insert(identifier.clone(), hub.subscribe(env.expect("checked"), &updates));
                             "confirm_subscription"
                         } else {
                             "reject_subscription"
@@ -198,24 +299,17 @@ async fn run(socket: WebSocket, state: Arc<WebState>, user: Option<(i64, i64, Op
                 }
             }
             ev = events.recv() => {
-                let (env, msg) = match ev {
-                    Ok(e) => e,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return,
+                let Some((key, message)) = ev else { return };
+                let Some((identifier, sub)) = subs.iter().find(|(_, sub)| sub.key == key) else { continue };
+                let (identifier, env) = (identifier.clone(), sub.env);
+                let still = authorized(&app, session_id, user_id, only, env).await;
+                let reply = if still {
+                    json!({"identifier": identifier, "message": message.as_ref()})
+                } else {
+                    subs.remove(&identifier);
+                    json!({"identifier": identifier, "type": "reject_subscription"})
                 };
-                let targets: Vec<String> = subs.iter().filter(|(_, e)| **e == env).map(|(i, _)| i.clone()).collect();
-                if targets.is_empty() { continue; }
-                let st = state.clone();
-                let still = tokio::task::spawn_blocking(move || authorized(&st, session_id, user_id, only, env)).await.unwrap_or(false);
-                let message: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
-                for identifier in targets {
-                    if still {
-                        if tx.send(text(json!({"identifier": identifier, "message": message}))).await.is_err() { return; }
-                    } else {
-                        subs.remove(&identifier);
-                        if tx.send(text(json!({"identifier": identifier, "type": "reject_subscription"}))).await.is_err() { return; }
-                    }
-                }
+                if tx.send(text(reply)).await.is_err() { return; }
             }
         }
     }
@@ -225,18 +319,35 @@ async fn run(socket: WebSocket, state: Arc<WebState>, user: Option<(i64, i64, Op
 mod tests {
     use super::*;
 
-    #[test]
-    fn broadcasts_are_throttled_per_environment() {
-        let hub = Hub::new();
-        let mut rx = hub.subscribe();
-        assert!(hub.ingested(1, &[("request".into(), 3)]));
-        assert!(!hub.ingested(1, &[("request".into(), 1)]), "within 2 s");
-        assert!(hub.ingested(2, &[]), "another environment is independent");
-        let (env, msg) = rx.try_recv().unwrap();
-        assert_eq!(env, 1);
-        let v: Value = serde_json::from_str(&msg).unwrap();
-        assert_eq!(v["event"], "ingested");
-        assert_eq!(v["counts"]["request"], 3);
-        assert!(v["at"].as_str().unwrap().ends_with('Z'));
+    #[tokio::test]
+    async fn laravel_broadcasts_private_updates_only_to_subscribed_environments() {
+        let control = crate::control::Control::open(std::path::Path::new(":memory:")).unwrap();
+        let app = control.application();
+        let hub = app.resolve::<Hub>().await;
+        let broadcasts = app.scope(async || laravel::broadcast::fake()).await;
+        let (a, mut first) = mpsc::channel(8);
+        let (b, mut second) = mpsc::channel(8);
+        let sub = hub.subscribe(1, &a);
+        let _other = hub.subscribe(2, &b);
+        assert!(!hub.ingested(app, 3, &[]).await.unwrap(), "no subscribers");
+        assert!(hub.ingested(app, 1, &[("request".into(), 3)]).await.unwrap());
+        assert!(!hub.ingested(app, 1, &[("request".into(), 1)]).await.unwrap(), "within 2 s");
+        assert!(second.try_recv().is_err());
+        assert!(hub.ingested(app, 2, &[]).await.unwrap(), "another environment is independent");
+        let (key, msg) = first.try_recv().unwrap();
+        assert_eq!(key, sub.key);
+        assert_eq!(msg["event"], "ingested");
+        assert_eq!(msg["counts"]["request"], 3);
+        assert!(msg["at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(msg.as_object().unwrap().len(), 3);
+        assert!(first.try_recv().is_err());
+        assert!(second.try_recv().is_ok());
+        broadcasts.assert_broadcasted_times::<Ingested>(2);
+        broadcasts.assert_broadcasted_where::<Ingested>(|event| {
+            event.channels == ["private-environment_1"] && !event.queued && event.payload["counts"]["request"] == 3 && event.payload.get("env_id").is_none()
+        });
+        drop(sub);
+        assert!(!hub.channels.lock().unwrap().subscribers.contains_key(&1));
+        assert!(!hub.channels.lock().unwrap().last.contains_key(&1));
     }
 }

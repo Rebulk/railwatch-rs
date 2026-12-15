@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 
 use crate::control_schema::{self, SELF_HOSTED_PLAN, SELF_HOSTED_QUOTA};
 
+pub(crate) mod validation;
+pub use validation::{name_errors, password_errors, validate_application, validate_environment_name, validate_new_user};
+
 /// What ingest needs of an environment (Environment + its account).
 #[derive(Debug, Clone)]
 pub struct Environment {
@@ -56,6 +59,8 @@ impl Environment {
 }
 
 pub struct Control {
+    path: std::path::PathBuf,
+    application: std::sync::OnceLock<laravel::Application>,
     conn: Mutex<Connection>,
     enforce_quota: bool,
     /// The integration-settings key and SMTP for alert delivery, set once
@@ -157,21 +162,6 @@ fn invalid<T>(attr: &str, message: &str) -> ModelResult<T> {
 /// and have no control characters.
 pub const MAX_NAME_CHARS: usize = 100;
 
-/// A user's or account's name: present, at most MAX_NAME_CHARS, no control
-/// characters (a line break included).
-pub fn name_errors(name: &str) -> Vec<(String, String)> {
-    let name = name.trim();
-    if name.is_empty() {
-        vec![("name".into(), "can't be blank".into())]
-    } else if name.chars().count() > MAX_NAME_CHARS {
-        vec![("name".into(), format!("is too long (maximum is {MAX_NAME_CHARS} characters)"))]
-    } else if name.chars().any(char::is_control) {
-        vec![("name".into(), "can't contain line breaks or control characters".into())]
-    } else {
-        Vec::new()
-    }
-}
-
 /// A name from elsewhere (an identity provider) made acceptable: control
 /// characters become spaces, then it is cut to MAX_NAME_CHARS.
 pub fn clean_name(name: &str) -> String {
@@ -215,12 +205,23 @@ pub fn valid_email(s: &str) -> bool {
     local_ok && domain_ok
 }
 
-const COLUMNS: &str = "e.id, e.slug, e.paused_at IS NOT NULL, a.monthly_event_quota + a.additional_events_cap,
-  (SELECT COALESCE(SUM(m.events), 0) FROM ingest_usage_months m JOIN environments e2 ON e2.id = m.environment_id
-     JOIN applications ap2 ON ap2.id = e2.application_id WHERE ap2.account_id = a.id AND m.month = ?2),
-  a.retention_days, e.ingest_followup_gc_before, e.raw_pruned_through, a.id";
-
-const FROM: &str = "FROM environments e JOIN applications ap ON ap.id = e.application_id JOIN accounts a ON a.id = ap.account_id";
+// Shared by the synchronous control tools and Laravel's request guard.
+// The usage ledger is only needed on the write path when quotas are on.
+macro_rules! environments {
+    ($condition:literal, $quota:literal) => {
+        concat!(
+            "SELECT e.id, e.slug, e.paused_at IS NOT NULL, a.monthly_event_quota + a.additional_events_cap,
+            CASE WHEN ",
+            $quota,
+            " THEN
+              (SELECT COALESCE(SUM(m.events), 0) FROM ingest_usage_months m JOIN environments e2 ON e2.id = m.environment_id
+                 JOIN applications ap2 ON ap2.id = e2.application_id WHERE ap2.account_id = a.id AND m.month = ?2)
+            ELSE 0 END, a.retention_days, e.ingest_followup_gc_before, e.raw_pruned_through, a.id
+            FROM environments e JOIN applications ap ON ap.id = e.application_id JOIN accounts a ON a.id = ap.account_id ",
+            $condition
+        )
+    };
+}
 
 fn month_start(month: &str) -> String {
     format!("{month}-01")
@@ -237,11 +238,26 @@ impl Control {
         conn.execute_batch("PRAGMA journal_mode = wal; PRAGMA synchronous = normal; PRAGMA foreign_keys = on;")?;
         control_schema::migrate(&mut conn)?;
         Ok(Control {
+            path: path.to_owned(),
+            application: std::sync::OnceLock::new(),
             conn: Mutex::new(conn),
             enforce_quota,
             alerting: std::sync::OnceLock::new(),
             health: Mutex::new(None),
             health_reads: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// One Laravel runtime per control database. Configure before starting
+    /// background workers so HTTP and offline deliveries use the same settings.
+    pub fn configure_application(&self, config: &crate::config::Config) -> &laravel::Application {
+        self.application.get_or_init(|| crate::web::application(&config.url, config.smtp.as_ref(), &self.path))
+    }
+
+    pub fn application(&self) -> &laravel::Application {
+        self.application.get_or_init(|| {
+            let settings = self.alerting();
+            crate::web::application(settings.map_or("http://localhost", |s| s.url.as_str()), settings.and_then(|s| s.smtp.as_ref()), &self.path)
         })
     }
 
@@ -309,6 +325,33 @@ impl Control {
         })
     }
 
+    /// Read through the Laravel pool without contending for the control
+    /// writer. Native and envelope credentials use different indexed columns.
+    pub(crate) async fn ingest_identity(&self, token: &str, sentry: bool) -> laravel::Result<Option<Environment>> {
+        use laravel::db::{
+            self,
+            sqlx::{Row, Sqlite},
+        };
+        let connection = db::default_connection_for::<Sqlite>()?;
+        let sql = if sentry { environments!("WHERE e.sentry_token_digest = ?1", "?3") } else { environments!("WHERE e.token_digest = ?1", "?3") };
+        let month = month_of(crate::time::now_micros());
+        let Some(row) = connection.query(sql).bind(digest(token)).bind(month_start(&month)).bind(self.enforce_quota).select_one().await? else {
+            return Ok(None);
+        };
+        Ok(Some(Environment {
+            id: row.try_get(0)?,
+            slug: row.try_get(1)?,
+            paused: row.try_get(2)?,
+            monthly_event_quota: if self.enforce_quota { Some(row.try_get(3)?) } else { None },
+            events_this_month: row.try_get(4)?,
+            usage_month: Some(month),
+            retention_days: row.try_get(5)?,
+            ingest_followup_gc_before: micros(row.try_get(6)?),
+            raw_pruned_through: row.try_get::<Option<&str>, _>(7)?.map(micros),
+            account_id: row.try_get(8)?,
+        }))
+    }
+
     /// Environment.authenticate (native ingest token `rw_...` only).
     pub fn authenticate(&self, token: &str) -> rusqlite::Result<Option<Environment>> {
         if token.is_empty() {
@@ -317,7 +360,7 @@ impl Control {
         let d = digest(token);
         let month = month_of(crate::time::now_micros());
         self.with(|c| {
-            c.prepare_cached(&format!("SELECT {COLUMNS} {FROM} WHERE e.token_digest = ?1"))?
+            c.prepare_cached(environments!("WHERE e.token_digest = ?1", "1"))?
                 .query_row(params![d, month_start(&month)], |r| self.ingest_row(r, &month))
                 .optional()
         })
@@ -332,7 +375,7 @@ impl Control {
         let d = digest(token);
         let month = month_of(crate::time::now_micros());
         self.with(|c| {
-            c.prepare_cached(&format!("SELECT {COLUMNS} {FROM} WHERE e.sentry_token_digest = ?1"))?
+            c.prepare_cached(environments!("WHERE e.sentry_token_digest = ?1", "1"))?
                 .query_row(params![d, month_start(&month)], |r| self.ingest_row(r, &month))
                 .optional()
         })
@@ -359,9 +402,7 @@ impl Control {
     pub fn find(&self, id: i64) -> rusqlite::Result<Option<Environment>> {
         let month = month_of(crate::time::now_micros());
         self.with(|c| {
-            c.prepare_cached(&format!("SELECT {COLUMNS} {FROM} WHERE e.id = ?1"))?
-                .query_row(params![id, month_start(&month)], |r| self.ingest_row(r, &month))
-                .optional()
+            c.prepare_cached(environments!("WHERE e.id = ?1", "1"))?.query_row(params![id, month_start(&month)], |r| self.ingest_row(r, &month)).optional()
         })
     }
 
@@ -422,7 +463,7 @@ impl Control {
     pub fn list(&self) -> rusqlite::Result<Vec<Environment>> {
         let month = month_of(crate::time::now_micros());
         self.with(|c| {
-            let mut s = c.prepare(&format!("SELECT {COLUMNS} {FROM} ORDER BY e.id"))?;
+            let mut s = c.prepare(environments!("ORDER BY e.id", "1"))?;
             s.query_map(params![rusqlite::types::Null, month_start(&month)], |r| self.ingest_row(r, &month))?.collect()
         })
     }
@@ -488,6 +529,16 @@ impl Control {
     /// hit costs).
     fn sign_in_with(&self, email: &str, user_agent: Option<&str>, ip: Option<&str>, verify: impl FnOnce(&str) -> bool) -> rusqlite::Result<Option<i64>> {
         let found = self.with(|c| find_user_by_email(c, email))?;
+        self.finish_sign_in(found, user_agent, ip, verify)
+    }
+
+    pub(crate) fn finish_sign_in(
+        &self,
+        found: Option<User>,
+        user_agent: Option<&str>,
+        ip: Option<&str>,
+        verify: impl FnOnce(&str) -> bool,
+    ) -> rusqlite::Result<Option<i64>> {
         if !verify(found.as_ref().map_or(dummy_digest(), |u| u.password_digest.as_str())) {
             return Ok(None);
         }
@@ -504,7 +555,7 @@ impl Control {
         })
     }
 
-    /// The one control connection, for every account. A panic while it was
+    /// The shared connection for domain transactions. A panic while it was
     /// held (a handler bug) must not take the server down for everyone: the
     /// lock is recovered, not unwrapped. The connection itself is sound (a
     /// rusqlite Transaction rolls back when the panic drops it); anything
@@ -598,37 +649,6 @@ pub fn application_defaults(name: &str, issue_prefix: Option<&str>) -> (String, 
     (slug, prefix)
 }
 
-pub fn validate_application(name: &str, slug: &str, issue_prefix: &str, repository_url: Option<&str>) -> Vec<(String, String)> {
-    let mut e = Vec::new();
-    if name.trim().is_empty() {
-        e.push(("name".into(), "can't be blank".into()));
-    }
-    if slug.is_empty() {
-        e.push(("slug".into(), "can't be blank".into()));
-    } else if !slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        e.push(("slug".into(), "is invalid".into()));
-    }
-    if issue_prefix.is_empty() {
-        e.push(("issue_prefix".into(), "can't be blank".into()));
-    } else {
-        if issue_prefix.chars().count() > 8 {
-            e.push(("issue_prefix".into(), "is too long (maximum is 8 characters)".into()));
-        }
-        if !issue_prefix.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
-            e.push(("issue_prefix".into(), "is invalid".into()));
-        }
-    }
-    if let Some(u) = repository_url.filter(|u| !u.trim().is_empty()) {
-        let ok = (u.starts_with("http://") || u.starts_with("https://"))
-            && !u.chars().any(char::is_whitespace)
-            && u.split_once("://").is_some_and(|(_, r)| !r.is_empty());
-        if !ok {
-            e.push(("repository_url".into(), "must be a single http:// or https:// URL".into()));
-        }
-    }
-    e
-}
-
 pub fn insert_application(
     tx: &Connection,
     account_id: i64,
@@ -668,17 +688,6 @@ pub fn touch_application(tx: &Connection, application_id: i64) -> rusqlite::Resu
     tx.execute("UPDATE applications SET updated_at = ? WHERE id = ?", params![now, application_id])?;
     tx.execute("UPDATE accounts SET updated_at = ? WHERE id = (SELECT account_id FROM applications WHERE id = ?)", params![now, application_id])?;
     Ok(())
-}
-
-/// Environment name validation: presence, format /\A[a-z0-9_-]+\z/.
-pub fn validate_environment_name(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        Some("can't be blank")
-    } else if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
-        Some("is invalid")
-    } else {
-        None
-    }
 }
 
 pub fn insert_environment(tx: &Connection, application_id: i64, name: &str, slug: &str, token_digest: &str, token_prefix: &str) -> ModelResult<i64> {
@@ -858,52 +867,29 @@ pub fn dummy_digest() -> &'static str {
     D.get_or_init(|| hash_password(&base58(16)))
 }
 
-/// User validations for sign-up / password change; email normalised.
-pub fn validate_new_user(name: &str, email: &str, password: &str, confirmation: Option<&str>) -> Vec<(String, String)> {
-    let mut e = Vec::new();
-    if confirmation.is_some_and(|c| c != password) {
-        e.push(("password_confirmation".into(), "doesn't match Password".into()));
-    }
-    e.extend(name_errors(name));
-    if email.is_empty() {
-        e.push(("email".into(), "can't be blank".into()));
-    } else if !valid_email(email) {
-        e.push(("email".into(), "is invalid".into()));
-    }
-    e.extend(password_errors(password));
-    e
-}
-
-pub fn password_errors(password: &str) -> Vec<(String, String)> {
-    let mut e = Vec::new();
-    if password.is_empty() {
-        e.push(("password".into(), "can't be blank".into()));
-    } else if password.chars().count() < MIN_PASSWORD {
-        e.push(("password".into(), format!("is too short (minimum is {MIN_PASSWORD} characters)")));
-    }
-    if password.len() > MAX_PASSWORD_BYTES {
-        e.push(("password".into(), format!("is too long (maximum is {MAX_PASSWORD_BYTES} bytes)")));
-    }
-    e
-}
-
 pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-#[derive(Debug, Clone)]
+/// Control records use the imported Rails text timestamps. Map their names
+/// explicitly so the ORM never rewrites them as native Timestamp columns.
+#[laravel::model::model]
 pub struct User {
     pub id: i64,
     pub name: String,
     pub email: String,
+    #[serde(skip)]
     pub password_digest: String,
     pub verified: bool,
     pub provider: Option<String>,
     pub editor: String,
     pub editor_root: Option<String>,
     pub weekly_digest: bool,
-    pub created_at: String,
-    pub updated_at: String,
+    #[column("created_at")]
+    pub registered_at: String,
+    #[column("updated_at")]
+    pub modified_at: String,
+    #[serde(skip)]
     pub password_reset_sent_at: Option<String>,
 }
 
@@ -921,8 +907,9 @@ fn user_row(r: &rusqlite::Row) -> rusqlite::Result<User> {
         editor: r.get(6)?,
         editor_root: r.get(7)?,
         weekly_digest: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
+        __connection: Default::default(),
+        registered_at: r.get(9)?,
+        modified_at: r.get(10)?,
         password_reset_sent_at: r.get(11)?,
     })
 }
@@ -1066,19 +1053,23 @@ pub fn session_cookie(c: &Connection, id: i64) -> rusqlite::Result<Option<String
 /// from before tokens (or an imported row) has none, and is opened by a bare
 /// id only; a session with a token is never opened without it.
 pub fn find_session_by_cookie(c: &Connection, value: &str) -> rusqlite::Result<Option<Session>> {
-    use subtle::ConstantTimeEq;
-    let (id, given) = match value.split_once('.') {
-        Some((id, token)) => (id, Some(token)),
-        None => (value, None),
-    };
-    let Ok(id) = id.parse::<i64>() else { return Ok(None) };
+    let Some((id, given)) = session_parts(value) else { return Ok(None) };
     let stored: Option<Option<String>> = c.prepare_cached("SELECT token FROM sessions WHERE id = ?")?.query_row([id], |r| r.get(0)).optional()?;
-    let matches = match (stored, given) {
-        (Some(Some(stored)), Some(given)) => bool::from(stored.as_bytes().ct_eq(given.as_bytes())),
-        (Some(None), None) => true,
+    if stored.is_some_and(|token| session_matches(token.as_deref(), given)) { find_session(c, id) } else { Ok(None) }
+}
+
+pub(crate) fn session_parts(value: &str) -> Option<(i64, Option<&str>)> {
+    let (id, token) = value.split_once('.').map_or((value, None), |(id, token)| (id, Some(token)));
+    Some((id.parse().ok()?, token))
+}
+
+pub(crate) fn session_matches(stored: Option<&str>, given: Option<&str>) -> bool {
+    use subtle::ConstantTimeEq;
+    match (stored, given) {
+        (Some(stored), Some(given)) => bool::from(stored.as_bytes().ct_eq(given.as_bytes())),
+        (None, None) => true,
         _ => false,
-    };
-    if matches { find_session(c, id) } else { Ok(None) }
+    }
 }
 
 pub fn find_session(c: &Connection, id: i64) -> rusqlite::Result<Option<Session>> {

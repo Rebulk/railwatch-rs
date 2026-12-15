@@ -69,9 +69,9 @@ fn start(name: &str) -> Srv {
                 cpu: Arc::new(tokio::sync::Semaphore::new(4)),
                 disk: Default::default(),
             });
-            tokio::spawn(followups::run_with(c2, rx, None, Some(jobs.background.clone())));
+            tokio::spawn(followups::run_with(c2, rx, false, Some(jobs.background.clone())));
             let listener = tokio::net::TcpListener::from_std(l).unwrap();
-            axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(listener, http::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
     let heartbeats = hb_rx.recv().unwrap();

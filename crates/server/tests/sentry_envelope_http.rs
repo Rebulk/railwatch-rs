@@ -80,9 +80,9 @@ fn start(ip_limit: u64, env_limit: u64) -> Server {
                 cpu: Arc::new(tokio::sync::Semaphore::new(4)),
                 disk,
             });
-            tokio::spawn(followups::run_with(c2, rx, None, Some(jobs.background.clone())));
+            tokio::spawn(followups::run_with(c2, rx, false, Some(jobs.background.clone())));
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-            axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(listener, http::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
     Server { addr, dir: TempDir(dir), control, token, sentry_token, env_id: env.id }
@@ -513,9 +513,8 @@ fn check_envelope_routing(base_path: &str) {
             let (tx, rx) = followups::channel();
             let tenants = Tenants::new(cfg2.tenants_dir(), Duration::from_secs(60), tx);
             let disk = tenants.disk();
-            let hub = railwatch_server::web::cable::Hub::new();
             let jobs = railwatch_server::jobs::start(c2.clone(), cfg2.tenants_dir());
-            tokio::spawn(followups::run_with(c2.clone(), rx, Some(hub.clone()), Some(jobs.background.clone())));
+            tokio::spawn(followups::run_with(c2.clone(), rx, true, Some(jobs.background.clone())));
             let ingest_state = Arc::new(AppState {
                 control: c2.clone(),
                 tenants: tenants.clone(),
@@ -527,8 +526,8 @@ fn check_envelope_routing(base_path: &str) {
                 cpu: Arc::new(tokio::sync::Semaphore::new(4)),
                 disk,
             });
-            let web_state = Arc::new(railwatch_server::web::WebState::new(c2, cfg2, tenants, hub).expect("web state"));
-            let app = railwatch_server::web::mounted(web_state, http::router(ingest_state)).await.into_make_service_with_connect_info::<SocketAddr>();
+            let web_state = Arc::new(railwatch_server::web::WebState::new(c2, cfg2, tenants).expect("web state"));
+            let app = railwatch_server::web::mounted(web_state, http::router(ingest_state).await).await.into_make_service_with_connect_info::<SocketAddr>();
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
             axum::serve(listener, app).await.unwrap();
         });

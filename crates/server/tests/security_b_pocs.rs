@@ -63,7 +63,7 @@ fn start() -> Server {
             });
             tokio::spawn(followups::run(control, rx));
             let listener = tokio::net::TcpListener::from_std(l).unwrap();
-            axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(listener, http::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
     std::thread::sleep(Duration::from_millis(200));

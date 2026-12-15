@@ -21,7 +21,8 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use laravel::inertia;
+use laravel::{db, inertia};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::WebState;
@@ -207,13 +208,19 @@ impl Ctx {
     /// Renders `component` with InertiaController's shared props plus
     /// `extra_shared` (EnvironmentScoped's) and the page's own props.
     pub async fn render(&self, component: &str, props: Value, extra_shared: Option<Value>) -> Response {
-        let shared = match self.shared_props().await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "shared props failed");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
-            }
-        };
+        self.render_with_navigation(component, props, extra_shared, None).await
+    }
+
+    /// Dashboard rows already contain the sidebar data. Keep them typed
+    /// until Inertia decides whether the client needs the once prop.
+    pub(super) async fn render_with_navigation(
+        &self,
+        component: &str,
+        props: Value,
+        extra_shared: Option<Value>,
+        navigation: Option<Vec<NavigationApplication>>,
+    ) -> Response {
+        let shared = self.shared_props(navigation);
         for (k, v) in shared {
             self.inertia.share(k, v);
         }
@@ -234,10 +241,10 @@ impl Ctx {
         laravel::http::IntoResponse::into_response(page).into_http()
     }
 
-    async fn shared_props(&self) -> rusqlite::Result<inertia::Props> {
+    fn shared_props(&self, navigation: Option<Vec<NavigationApplication>>) -> inertia::Props {
         let cur = &self.current;
         let user = cur.user.as_ref().map(|u| {
-            json!({"id": u.id, "email": u.email, "name": u.name, "created_at": t_json(&u.created_at), "updated_at": t_json(&u.updated_at),
+            json!({"id": u.id, "email": u.email, "name": u.name, "created_at": t_json(&u.registered_at), "updated_at": t_json(&u.modified_at),
                    "verified": u.verified, "provider": u.provider, "editor": u.editor, "editor_root": u.editor_root})
         });
         let session = cur.session.as_ref().map(|s| json!({"id": s.id, "recently_authenticated": crate::control::recently_authenticated(s)}));
@@ -251,67 +258,120 @@ impl Ctx {
         let account_id = cur.account.as_ref().map(|a| a.id);
         // A trusted proxy's request sees only the proxy's account.
         let only = cur.is_proxied().then(|| account_id.unwrap_or(0));
-        let (accounts, applications) = self
-            .state
-            .db(move |c| {
-                c.with(|conn| {
-                    let accounts: Vec<Value> = match user_id {
-                        None => vec![],
-                        Some(uid) => conn
-                            .prepare_cached(
-                                "SELECT a.id, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id WHERE m.user_id = ?1 AND (?2 IS NULL OR a.id = ?2) ORDER BY a.name",
-                            )?
-                            .query_map(rusqlite::params![uid, only], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?})))?
-                            .collect::<rusqlite::Result<_>>()?,
-                    };
-                    let applications = match account_id {
-                        None => vec![],
-                        Some(aid) => navigation_applications(conn, aid)?,
-                    };
-                    Ok((accounts, applications))
-                })
-            })
-            .await?;
         let nav_key = match &cur.account {
             Some(a) => format!("navigation-{}-{}", a.id, rails_to_f(&a.updated_at)),
             None => "navigation-guest".to_string(),
         };
-        Ok(inertia::props! {
+        inertia::props! {
             auth => json!({"user": user, "session": session}),
             account => account,
-            accounts => accounts,
+            accounts => inertia::try_lazy(move || account_options(user_id, only)),
             flash => json!({"alert": pick("alert"), "warning": pick("warning"), "notice": pick("notice")}),
             google_oauth => self.state.config.google.is_some(),
-            applications => inertia::lazy(move || async move { Value::Array(applications) }).once_as(nav_key).until(std::time::Duration::from_secs(30)),
-        })
+            applications => navigation_prop(account_id, nav_key, navigation),
+        }
     }
 }
 
-/// InertiaController#navigation_applications.
-pub fn navigation_applications(conn: &rusqlite::Connection, account_id: i64) -> rusqlite::Result<Vec<Value>> {
-    let mut envs: std::collections::HashMap<i64, Vec<Value>> = Default::default();
-    let mut s = conn.prepare_cached(
-        "SELECT e.application_id, e.id, e.name, e.slug, e.last_seen_at, e.paused_at IS NOT NULL FROM environments e
-         JOIN applications ap ON ap.id = e.application_id WHERE ap.account_id = ? ORDER BY e.application_id, e.name",
-    )?;
-    let rows = s.query_map([account_id], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            json!({"id": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?, "slug": r.get::<_, String>(3)?,
-                   "last_seen_at": r.get::<_, Option<String>>(4)?.map(|t| t_json(&t)), "paused": r.get::<_, bool>(5)?}),
-        ))
-    })?;
-    for row in rows {
-        let (app, e) = row?;
-        envs.entry(app).or_default().push(e);
+#[derive(db::FromRow, Serialize)]
+struct AccountOption {
+    id: i64,
+    name: String,
+}
+
+async fn account_options(user_id: Option<i64>, only: Option<i64>) -> laravel::Result<Vec<AccountOption>> {
+    let Some(user_id) = user_id else { return Ok(Vec::new()) };
+    db::query!(
+        "SELECT a.id, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id
+         WHERE m.user_id = {user_id} AND ({only} IS NULL OR a.id = {only}) ORDER BY a.name"
+    )
+    .select_as()
+    .await
+}
+
+fn navigation_prop(account_id: Option<i64>, key: String, navigation: Option<Vec<NavigationApplication>>) -> inertia::Prop {
+    inertia::try_lazy(move || async move {
+        match (account_id, navigation) {
+            (None, _) => Ok(Vec::new()),
+            (Some(_), Some(apps)) => Ok(apps),
+            (Some(id), None) => navigation_applications(id, false).await,
+        }
+    })
+    .once_as(key)
+    .until(std::time::Duration::from_secs(30))
+}
+
+#[derive(Serialize)]
+pub(super) struct NavigationApplication {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub issue_prefix: String,
+    pub environments: Vec<NavigationEnvironment>,
+}
+
+#[derive(Serialize)]
+pub(super) struct NavigationEnvironment {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub last_seen_at: Option<String>,
+    pub paused: bool,
+    #[serde(skip)]
+    pub events_this_month: i64,
+    #[serde(skip)]
+    pub open_issues: i64,
+}
+
+/// One account-scoped read, including applications with no environments.
+/// Only the dashboard evaluates the indexed open-issue count. No control
+/// connection stays checked out while its telemetry files are read.
+pub(super) async fn navigation_applications(account_id: i64, dashboard: bool) -> laravel::Result<Vec<NavigationApplication>> {
+    #[derive(db::FromRow)]
+    struct NavigationRow {
+        id: i64,
+        name: String,
+        slug: String,
+        issue_prefix: String,
+        environment_id: Option<i64>,
+        environment_name: Option<String>,
+        environment_slug: Option<String>,
+        last_seen_at: Option<String>,
+        paused: bool,
+        events_this_month: Option<i64>,
+        open_issues: i64,
     }
-    let mut s = conn.prepare_cached("SELECT id, name, slug, issue_prefix FROM applications WHERE account_id = ? ORDER BY name")?;
-    let apps = s.query_map([account_id], |r| {
-        let id: i64 = r.get(0)?;
-        Ok(json!({"id": id, "name": r.get::<_, String>(1)?, "slug": r.get::<_, String>(2)?, "issue_prefix": r.get::<_, String>(3)?,
-                  "environments": envs.remove(&id).unwrap_or_default()}))
-    })?;
-    apps.collect()
+    let rows = db::query!(
+        "SELECT a.id, a.name, a.slug, a.issue_prefix, e.id AS environment_id, e.name AS environment_name, e.slug AS environment_slug,
+                e.last_seen_at, e.paused_at IS NOT NULL AS paused, e.events_this_month,
+                CASE WHEN {dashboard} AND e.id IS NOT NULL THEN
+                    (SELECT COUNT(*) FROM issues i WHERE i.environment_id = e.id AND i.status = 'open')
+                ELSE 0 END AS open_issues
+         FROM applications a LEFT JOIN environments e ON e.application_id = a.id
+         WHERE a.account_id = {account_id}
+         ORDER BY a.name, a.id, e.name"
+    )
+    .select_as::<NavigationRow>()
+    .await?;
+    let mut apps: Vec<NavigationApplication> = Vec::new();
+    for row in rows {
+        if apps.last().is_none_or(|app| app.id != row.id) {
+            apps.push(NavigationApplication { id: row.id, name: row.name, slug: row.slug, issue_prefix: row.issue_prefix, environments: Vec::new() });
+        }
+        if let Some(id) = row.environment_id {
+            let missing = || laravel::Error::msg("incomplete dashboard environment");
+            apps.last_mut().expect("application row").environments.push(NavigationEnvironment {
+                id,
+                name: row.environment_name.ok_or_else(missing)?,
+                slug: row.environment_slug.ok_or_else(missing)?,
+                last_seen_at: row.last_seen_at.as_deref().map(t_json),
+                paused: row.paused,
+                events_this_month: row.events_this_month.ok_or_else(missing)?,
+                open_issues: row.open_issues,
+            });
+        }
+    }
+    Ok(apps)
 }
 
 /// `TimeWithZone#as_json` of a datetime(6) column: ISO 8601 with
@@ -343,6 +403,35 @@ fn rails_to_f(db: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn navigation_skips_excluded_props_but_surfaces_a_failed_read() {
+        use axum::http::{HeaderMap, Method};
+        let response = |extras: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-inertia", "true".parse().unwrap());
+            for &(name, value) in extras {
+                headers.insert(name, value.parse().unwrap());
+            }
+            let request = ::inertia::Request::new(Method::GET, &"/monitoring/issues".parse().unwrap(), headers);
+            let inertia = ::inertia::Inertia::new(::inertia::Config::new(), request);
+            inertia.share("applications", navigation_prop(Some(7), "navigation-7-1.0".into(), None));
+            inertia.render("issues/index", ::inertia::props! { issues => ["one"] })
+        };
+        // The database has no application tables. An accidental read fails.
+        let app = crate::web::application("https://rw.example.com", None, std::path::Path::new(":memory:"));
+        app.scope(async || {
+            let once = response(&[("x-inertia-except-once-props", "navigation-7-1.0")]).into_page().await.unwrap();
+            assert_eq!(once.url, "/monitoring/issues");
+            assert!(!once.props.contains_key("applications"));
+            assert_eq!(once.metadata.once_props["navigation-7-1.0"].prop, "applications");
+            let partial = response(&[("x-inertia-partial-component", "issues/index"), ("x-inertia-partial-data", "issues")]).into_page().await.unwrap();
+            assert!(!partial.props.contains_key("applications"));
+            assert!(response(&[]).into_page().await.is_err());
+            assert!(response(&[("x-inertia-except-once-props", "navigation-7-0.0")]).into_page().await.is_err());
+        })
+        .await;
+    }
 
     #[test]
     fn back_paths_stay_on_site() {

@@ -17,18 +17,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::Router;
-use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use laravel::http::{Middleware, Next, Request, Response};
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
 use super::WebState;
 use super::cookies::{self, SessionData, SetCookie};
-use crate::control::{self, Session, User};
+use crate::control::{Session, User};
+use laravel::auth::RequestGuard;
 
 /// The signed-in browser, as Rails' `Current`.
 #[derive(Debug, Clone, Default)]
@@ -184,8 +183,14 @@ pub fn csrf_token(session: &SessionHandle) -> String {
     t
 }
 
-pub fn layer(router: Router, state: Arc<WebState>) -> Router {
-    router.layer(axum::middleware::from_fn_with_state(state, middleware))
+/// Laravel web middleware using Railwatch's existing cookie wire format.
+pub struct BrowserSession;
+
+impl Middleware for BrowserSession {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let state = request.extension::<Arc<WebState>>().expect("web state").clone();
+        Ok(middleware(state, request, next).await)
+    }
 }
 
 pub fn same_origin(headers: &HeaderMap) -> bool {
@@ -204,64 +209,38 @@ fn csrf_ok(headers: &HeaderMap, expected: &str) -> bool {
     given.is_some_and(|g| g.as_bytes().ct_eq(expected.as_bytes()).into())
 }
 
-async fn middleware(State(state): State<Arc<WebState>>, mut req: Request, next: Next) -> Response {
-    let jar = cookies::parse(req.headers());
+async fn middleware(state: Arc<WebState>, request: Request, next: Next) -> Response {
+    let jar = cookies::parse(request.headers());
     let session = SessionHandle(Arc::new(Mutex::new(SessionData::load(&state.keys, &jar))));
     // "<session id>.<token>" (control::session_cookie).
     let session_cookie: Option<String> = cookies::get(&jar, cookies::SESSION_TOKEN).and_then(|c| state.keys.verify(cookies::SESSION_TOKEN, c));
     let had_session_cookie = session_cookie.is_some();
     let account_pref: Option<i64> =
         cookies::get(&jar, cookies::ACCOUNT_ID).and_then(|c| state.keys.verify(cookies::ACCOUNT_ID, c)).and_then(|v| v.parse().ok());
-    let ip = state.client_ip(&req).to_string();
-    let user_agent = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_string);
-    // Verified (and the header removed) by proxy_auth::layer.
-    let proxied = req.extensions().get::<super::proxy_auth::Proxied>().map(|p| p.0.clone());
-    let proxy_role = proxied.as_ref().map(|c| c.role.clone());
-
-    let resolved = state
-        .db(move |c| {
-            if let Some(claims) = proxied {
-                let r = c.tx(|tx| {
-                    let (s, u, bound) = super::proxy_auth::resolve(tx, &claims)?;
-                    // Pinned to the proxy's account: never the account
-                    // cookie's choice among the user's other memberships.
-                    let account = find_account(tx, u.id, Some(bound))?.filter(|a| a.id == bound);
-                    Ok((Some(s), Some(u), account))
-                });
-                return match r {
-                    Ok(r) => Ok(Ok(r)),
-                    Err(control::ModelError::Sql(e)) => Err(e),
-                    // The proxy's account is gone, or setup has not run.
-                    Err(control::ModelError::Invalid(m)) => Ok(Err(m.into_iter().map(|(_, m)| m).collect::<Vec<_>>().join(", "))),
-                };
-            }
-            c.with(|conn| {
-                let Some(s) = session_cookie.map(|v| control::find_session_by_cookie(conn, &v)).transpose()?.flatten() else {
-                    return Ok(Ok((None, None, None)));
-                };
-                let user = control::find_user(conn, s.user_id)?;
-                let account = match &user {
-                    Some(u) => find_account(conn, u.id, account_pref)?,
-                    None => None,
-                };
-                Ok(Ok((Some(s), user, account)))
-            })
-        })
-        .await;
-    let (sess, user, account) = match resolved {
-        Ok(Ok(r)) => r,
-        Ok(Err(why)) => {
-            tracing::warn!(why, "trusted proxy request refused");
-            return (StatusCode::FORBIDDEN, "Forbidden: the trusted proxy has no account on this server").into_response();
+    let guard = super::identity::BrowserGuard { cookie: session_cookie, preferred: account_pref };
+    let identity = match guard.user(&request).await {
+        Ok(identity) => identity,
+        Err(e) if e.status() == StatusCode::FORBIDDEN => {
+            return Response::new((StatusCode::FORBIDDEN, "Forbidden: the trusted proxy has no account on this server"));
         }
         Err(e) => {
             tracing::error!(error = %e, "resolving the session failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
+            return Response::new((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
         }
     };
-    // A session row without its user (deleted) is no session.
-    let sess = sess.filter(|_| user.is_some());
-    let current = Arc::new(Current { session: sess, user, account, user_agent, ip, proxy_role });
+    let mut req = request.into_http();
+    let mut current = Current {
+        ip: state.client_ip(&req).to_string(),
+        user_agent: req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(str::to_string),
+        proxy_role: req.extensions().get::<super::proxy_auth::Proxied>().map(|p| p.0.role.clone()),
+        ..Current::default()
+    };
+    if let Some(identity) = identity {
+        current.session = Some(identity.session);
+        current.user = Some(identity.user);
+        current.account = identity.account;
+    }
+    let current = Arc::new(current);
 
     let token = csrf_token(&session);
     let method = req.method().clone();
@@ -270,23 +249,22 @@ async fn middleware(State(state): State<Arc<WebState>>, mut req: Request, next: 
     let form_checked = method == Method::POST && req.uri().path() == super::sessions_oauth::REQUEST_PATH;
     if mutating && !form_checked && (!same_origin(req.headers()) || !csrf_ok(req.headers(), &token)) {
         tracing::warn!(path = req.uri().path(), "CSRF check failed");
-        return (StatusCode::UNPROCESSABLE_ENTITY, "Can't verify CSRF token authenticity.").into_response();
+        return Response::new((StatusCode::UNPROCESSABLE_ENTITY, "Can't verify CSRF token authenticity."));
     }
     let browser_xsrf = cookies::get(&jar, XSRF_COOKIE).map(str::to_string);
 
     let outgoing = Outgoing::default();
-    req.extensions_mut().insert(state.clone());
     req.extensions_mut().insert(current.clone());
     req.extensions_mut().insert(session.clone());
     req.extensions_mut().insert(outgoing.clone());
 
-    let mut res = next.run(req).await;
+    let mut res = next.run(Request::from_http(req)).await;
 
     let secure = state.config.secure_cookies();
     let o = std::mem::take(&mut *outgoing.0.lock().unwrap());
     let mut set: Vec<SetCookie> = Vec::new();
     match o.session_token {
-        Some(Some(id)) => match state.db(move |c| c.with(|x| control::session_cookie(x, id))).await {
+        Some(Some(id)) => match super::identity::session_cookie(id).await {
             Ok(Some(value)) => set.push(SetCookie {
                 name: cookies::SESSION_TOKEN,
                 value: Some(state.keys.sign(cookies::SESSION_TOKEN, &value)),
@@ -298,7 +276,7 @@ async fn middleware(State(state): State<Arc<WebState>>, mut req: Request, next: 
             Ok(None) => {}
             Err(e) => {
                 tracing::error!(error = %e, "reading the new session failed");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
+                return Response::new((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
             }
         },
         Some(None) => set.push(SetCookie { name: cookies::SESSION_TOKEN, value: None, permanent: false, http_only: true, secure }),

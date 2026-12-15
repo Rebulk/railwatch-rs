@@ -424,11 +424,11 @@ Checked against railwatch-cloud @ 464f0fd in rw-baseline by:
    `SQLITE_OPEN_READ_ONLY` connection; under WAL they never take or wait for
    the writer's lock. Writes are RollupJob's (one IMMEDIATE transaction per
    type).
-4. **No job queue.** One worker thread per process owns the per-tenant
-   background work; a tokio scheduler runs recurring.yml's cadences
-   (jobs/mod.rs has the table). Alert delivery is a loop every 5 s instead of
-   DeliverAlertJob + a 1-minute reconciler; the outbox states, lease (5 min),
-   attempts (5) and retry delays (1/5/15/60 min) are Rails'.
+4. **In-process jobs.** Laravel ticks dispatch synchronous jobs on the
+   server's Tokio runtime. The schedule lives in `jobs/scheduler.rs`.
+   A dedicated thread owns tenant background work. Every five seconds
+   the delivery job checks the SQLite outbox, keeping the Rails lease
+   (5 min), attempts (5) and retry delays (1/5/15/60 min).
 5. **Receipted usage** is counted once at commit (Phase 1, unchanged); the
    drain does not count it again. The drain does the grouping (claimed per
    group, exactly once) and clears the follow-ups; it recomputes hours only
@@ -600,7 +600,7 @@ events.
    "your app went silent" belongs on that app's page.
 4. **Retry schedule vs the reconcile window.** Rails' 1-hour
    RECONCILE_WINDOW bounds only its reconciler; an alert in its retry
-   schedule has a job queued and is delivered at any age. With no job queue,
+   schedule has a job queued and is delivered at any age. With the SQLite outbox,
    the claim lets alerts with attempts > 0, or explicitly retried ones,
    through the window (otherwise attempt 5, due ~81 min after creation, was
    silently never made). Retry marks `delivery_enqueued_until = now` for

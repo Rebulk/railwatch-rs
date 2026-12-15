@@ -104,8 +104,7 @@ fn start() -> Server {
         let (tx, rx) = followups::channel();
         let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx);
         let jobs = railwatch_server::jobs::start(control.clone(), cfg.tenants_dir());
-        let hub = web::cable::Hub::new();
-        tokio::spawn(followups::run_with(control.clone(), rx, Some(hub.clone()), Some(jobs.background.clone())));
+        tokio::spawn(followups::run_with(control.clone(), rx, true, Some(jobs.background.clone())));
         let ingest_state = Arc::new(AppState {
             control: control.clone(),
             tenants: tenants.clone(),
@@ -117,8 +116,8 @@ fn start() -> Server {
             cpu: Arc::new(tokio::sync::Semaphore::new(4)),
             disk: tenants.disk(),
         });
-        let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, hub).expect("web state"));
-        let app = web::mounted(state, ingest::router(ingest_state)).await.into_make_service_with_connect_info::<SocketAddr>();
+        let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants).expect("web state"));
+        let app = web::mounted(state, ingest::router(ingest_state).await).await.into_make_service_with_connect_info::<SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1891,30 +1890,10 @@ const EXEMPT: &[(&str, &str, &str)] = &[
     ("ANY", "/api/v1/{*rest}", "account_a_api_tokens_get_nothing_of_account_b_over_the_rest_api"),
 ];
 
-/// The span of `src` from the `(` at `open` to its matching `)`.
-fn call_span(src: &str, open: usize) -> &str {
-    let (mut depth, mut quoted) = (0usize, false);
-    for (i, c) in src[open..].char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => {
-                depth -= 1;
-                if depth == 0 {
-                    return &src[open..open + i + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    &src[open..]
-}
-
-/// Laravel exposes the registered dashboard routes, including generated
-/// environment pages. Read the remaining Axum routes from source.
+/// Both session and stateless routes now come from the Laravel route table.
 fn source_routes() -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
-    for route in web::dashboard_routes(&web::dashboard_application("http://localhost")) {
+    for route in web::mounted_routes(&web::application("http://localhost", None, std::path::Path::new(":memory:"))) {
         for method in &route.methods {
             // Laravel adds HEAD to GET routes with the same handler.
             if method == "HEAD" && route.methods.iter().any(|m| m == "GET") {
@@ -1923,39 +1902,10 @@ fn source_routes() -> BTreeSet<(String, String)> {
             out.insert((method.clone(), route.uri.clone()));
         }
     }
-    let route_re = regex::Regex::new(r#"\.route\(\s*(?:"([^"]+)"|([A-Z_]+)\s*,)"#).unwrap();
-    let method_re = regex::Regex::new(r"\b(get|post|patch|put|delete|any)\(").unwrap();
-    let mut files = Vec::new();
-    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web"), &mut files);
-    for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
-        let text = std::fs::read_to_string(f).unwrap();
-        let src = text.split("#[cfg(test)]\nmod tests").next().unwrap();
-        // Every `.route(` call must be one the scanner reads: a path it
-        // cannot resolve fails here instead of being skipped. (`.route(` in
-        // a comment or doc line is not a call.)
-        let calls = src.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| l.matches(".route(").count()).sum::<usize>();
-        let parsed = route_re.find_iter(src).count();
-        assert_eq!(calls, parsed, "{}: a .route( whose path the isolation guard cannot read; teach source_routes() its form", f.display());
-        for m in route_re.captures_iter(src) {
-            let open = m.get(0).unwrap().start() + ".route".len();
-            let methods: Vec<String> = method_re.captures_iter(call_span(src, open)).map(|c| c[1].to_uppercase()).collect();
-            assert!(!methods.is_empty(), "{}: a .route( with no method: {}", f.display(), &m[0]);
-            let path = if let Some(p) = m.get(1) {
-                p.as_str().to_string()
-            } else {
-                let c = m.get(2).unwrap();
-                let re = regex::Regex::new(&format!(r#"const {}: &str = "([^"]+)";"#, c.as_str())).unwrap();
-                re.captures(src).unwrap_or_else(|| panic!("{}: const {} not found", f.display(), c.as_str()))[1].to_string()
-            };
-            for method in methods {
-                out.insert((method, path.clone()));
-            }
-        }
-    }
     out
 }
 
-/// Every route the web router registers (read from Laravel and source, so a new
+/// Every route the web router registers (read from Laravel, so a new
 /// one is seen) is probed by the dashboard tests, covered by the API, MCP
 /// or cable test, or exempted above with a reason; and every route those
 /// lists name still exists. PUT routes share their PATCH handler
@@ -1970,6 +1920,18 @@ fn every_web_route_in_the_source_is_probed_or_exempted() {
         covered.insert((p.method.to_string(), p.route));
     }
     let exempt: BTreeSet<(String, String)> = EXEMPT.iter().map(|(m, p, _)| (m.to_string(), p.to_string())).collect();
+    // The REST probes use fixture names ({app}, {issue}) while handlers
+    // use controller parameter names ({application_id}, {id}).
+    let param = regex::Regex::new(r"\{[a-z_]+\}").unwrap();
+    let normalize = |method: &str, path: &str| (method.to_owned(), param.replace_all(path.split('?').next().unwrap(), "{}").into_owned());
+    let probes: BTreeSet<_> = API_ROUTES.iter().map(|(_, method, path)| normalize(method, path)).collect();
+    let actions: BTreeSet<_> = web::api::registered_endpoints()
+        .map(|(method, path)| {
+            covered.insert(("ANY".to_owned(), path.to_owned()));
+            normalize(method.as_str(), path)
+        })
+        .collect();
+    assert_eq!(actions, probes, "REST actions vs API isolation probes");
     let mut missing = Vec::new();
     for (m, p) in &source {
         let key = (m.clone(), p.clone());
@@ -2025,8 +1987,76 @@ fn every_api_action_mcp_method_and_ingest_path_is_covered() {
     assert_eq!(templates, known, "MCP resource templates vs b_resources (docs are static text, no tenant data)");
 
     let http = src("http.rs");
-    let route_fn = between(&http, "fn route(method: &Method, path: &str) -> Option<Action>", "\n}");
+    let route_fn = between(&http, "const ENDPOINTS:", "\n];");
     let paths: BTreeSet<String> = regex::Regex::new(r#""(/ingest[^"]*)""#).unwrap().captures_iter(&route_fn).map(|c| c[1].to_string()).collect();
     let sent: BTreeSet<String> = ["/ingest", "/ingest/ping", "/ingest/deploys", "/ingest/kamal", "/ingest/sourcemaps"].iter().map(|s| s.to_string()).collect();
     assert_eq!(paths, sent, "http.rs ingest routes vs what the ingest-key test sends");
+}
+
+#[test]
+fn laravel_rest_routes_preserve_rails_aliases_and_methods() {
+    let fx = fx();
+    let token = &fx.tokens[0].1;
+    let get = |path: &str| api(&fx.s, token, "GET", path, None);
+    let list = get("/api/v1/applications");
+    assert_eq!(list.status, 200);
+    for alias in ["/api/v1/applications.json/", "/api/v1//applications/", "/api/v1/%61pplications", "/api/v1/applications.%FF"] {
+        let result = get(alias);
+        assert_eq!(result.status, 200, "{alias}");
+        assert_eq!(result.body, list.body, "{alias}");
+    }
+    let show = format!("/api/v1/applications/{}", fx.a.apps[0].id);
+    assert_eq!(get(&show).status, 200);
+    assert_eq!(get(&format!("{show}.json")).body, get(&show).body);
+    assert_eq!(get(&format!("/api/v1/applications/{}.json", fx.b.apps[0].id)).status, 404);
+    for path in ["/api/v1/me", "/api/v1/me.json"] {
+        let missing = api(&fx.s, token, "POST", path, None);
+        assert_eq!(missing.status, 404);
+        for method in ["TRACE", "PROPFIND"] {
+            let result = api(&fx.s, token, method, path, None);
+            assert_eq!(result.status, 404);
+            assert_eq!(result.body, missing.body);
+        }
+    }
+}
+
+#[test]
+fn multipart_requests_keep_the_api_and_mcp_body_errors() {
+    let fx = fx();
+    let headers = [("Content-Type".to_owned(), "multipart/form-data; boundary=test".to_owned())];
+    let body = vec![b'x'; 17 << 20];
+    for path in ["/api/v1/me", "/mcp"] {
+        let response = raw(fx.s.addr, "POST", path, &headers, &body);
+        assert_eq!(response.status, 413);
+        assert_eq!(response.json(), json!({"error":"body too large"}));
+    }
+}
+
+#[test]
+fn laravel_model_writes_are_visible_to_the_control_connection() {
+    let fx = fx();
+    let mut browser = fx.sessions[0].1.clone();
+    let env = fx.a.env().id;
+    let views = format!("/apps/{}/envs/{env}/saved_views", fx.a.apps[0].id);
+    let result = browser.send(&fx.s, "POST", &views, "name=Test+view&page=requests&window=7d&shared=0");
+    assert_eq!(result.status, 302, "{}", result.body);
+    let id: i64 = fx
+        .s
+        .control
+        .with(|c| c.query_row("SELECT id FROM saved_views WHERE environment_id=? AND name='Test view' AND shared=0 AND \"window\"='7d'", [env], |r| r.get(0)))
+        .unwrap();
+    let edit = format!("{views}/{id}");
+    assert_eq!(browser.send(&fx.s, "PATCH", &edit, "pinned=0&name=Renamed").status, 302);
+    let count = || {
+        fx.s.control
+            .with(|c| c.query_row("SELECT count(*) FROM saved_views WHERE id=? AND pinned=0 AND name='Renamed' AND shared=0", [id], |r| r.get::<_, i64>(0)))
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    assert_eq!(browser.send(&fx.s, "DELETE", &edit, "").status, 302);
+    assert_eq!(count(), 0);
+    let invitation = fx.s.control.tx(|tx| control::create_invitation(tx, fx.a.id, fx.a.owner, "withdraw@test.example", "member")).unwrap();
+    let path = format!("/settings/invitations/{}", invitation.id);
+    assert_eq!(browser.send(&fx.s, "DELETE", &path, "").status, 302);
+    assert_eq!(browser.send(&fx.s, "DELETE", &path, "").status, 404);
 }

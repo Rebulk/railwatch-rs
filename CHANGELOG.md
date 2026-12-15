@@ -7,6 +7,15 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- Railwatch now runs its dashboard, APIs, ingest routes and background
+  jobs in one Laravel Rust application with Inertia 3. Existing databases,
+  cookies, tokens, SDKs and Action Cable clients continue to work.
+- The dashboard batches application and environment reads. Scheduled
+  detector scans select eligible environments in one query.
+- Backups and restores stream through Laravel storage. Compressed objects
+  of 8 MiB or more use multipart uploads. Check the bucket permissions and
+  prefix requirements in [Self-hosting](docs/SELF-HOST.md) before upgrading.
+
 ## v0.3.10 (2026-11-27)
 
 No upgrade steps: `railwatch upgrade` (or re-running install.sh) is

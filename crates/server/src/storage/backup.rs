@@ -21,7 +21,7 @@
 //! zstd-compressed (level 3, research/IMPROVEMENTS.md 2(i): ~8x) and PUT.
 //! A day is closed once it is two UTC days old (late rows arrive up to an
 //! hour late, MAX_FUTURE_AGE skew aside); a closed day file never changes
-//! again until retention deletes it, so it is uploaded once (HEAD first).
+//! again until retention deletes it, so it is uploaded once (LIST first).
 //! Exemplar copies write into an old core file; that file is uploaded again
 //! after its exemplars are copied (the marker is in the file, so the
 //! uploaded object records whether it has them: `.ex` suffix).
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 
 use super::layout::{self, Tier};
-use super::s3::S3;
+use super::s3::{BackupDisk, S3};
 
 #[derive(Debug, Default)]
 pub struct Pass {
@@ -73,12 +73,10 @@ pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn compress_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut f = std::fs::File::open(path)?;
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+fn compress_file(path: &Path) -> std::io::Result<impl Read + Send + 'static> {
+    let mut enc = zstd::stream::read::Encoder::new(std::fs::File::open(path)?, ZSTD_LEVEL)?;
     enc.multithread(2).ok();
-    std::io::copy(&mut f, &mut enc)?;
-    enc.finish()
+    Ok(enc)
 }
 
 /// Largest file a restore writes from one object. The bucket is outside
@@ -89,11 +87,7 @@ pub const MAX_RESTORED_FILE: u64 = 256 * 1024 * 1024 * 1024;
 /// A restore stops before leaving less than this free on the data disk.
 const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
-fn decompress_to(bytes: &[u8], path: &Path) -> std::io::Result<()> {
-    decompress_bounded(bytes, path, MAX_RESTORED_FILE, MIN_FREE_BYTES)
-}
-
-fn decompress_bounded(bytes: &[u8], path: &Path, max: u64, min_free: u64) -> std::io::Result<()> {
+fn decompress_bounded(bytes: impl Read, path: &Path, max: u64, min_free: u64) -> std::io::Result<()> {
     let tmp = path.with_extension("restoring");
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
@@ -168,7 +162,7 @@ fn data_version(conn: &Connection) -> Option<i64> {
 /// Uploads `src` unless it is unchanged since this process last uploaded
 /// it, or was uploaded less than `min_interval` ago.
 fn upload_if_changed(
-    s3: &S3,
+    s3: &BackupDisk<'_>,
     src: &Path,
     key: &str,
     scratch: &Path,
@@ -205,14 +199,13 @@ fn upload_if_changed(
 #[derive(Default)]
 pub struct Uploaded(std::collections::HashMap<String, Watch>);
 
-fn upload_snapshot(s3: &S3, src: &Path, key: &str, scratch: &Path, pass: &mut Pass) -> Result<(), String> {
+fn upload_snapshot(s3: &BackupDisk<'_>, src: &Path, key: &str, scratch: &Path, pass: &mut Pass) -> Result<(), String> {
     let tmp = scratch.join("snapshot.sqlite3");
     snapshot(src, &tmp).map_err(|e| format!("snapshot {}: {e}", src.display()))?;
     pass.bytes_raw += std::fs::metadata(&tmp).map_or(0, |m| m.len());
     let z = compress_file(&tmp).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&tmp);
-    pass.bytes_compressed += z.len() as u64;
-    s3.put(key, z)?;
+    pass.bytes_compressed += s3.put(key, z)?;
     pass.snapshots += 1;
     Ok(())
 }
@@ -224,6 +217,7 @@ pub fn closed(day: &str, now_micros: i64) -> bool {
 
 /// One backup pass over the whole data directory.
 pub fn run_pass(s3: &S3, data_dir: &Path, tenants_dir: &Path, now_micros: i64, last: &mut Uploaded) -> Result<Pass, String> {
+    let s3 = &s3.open()?;
     let mut pass = Pass::default();
     let scratch = data_dir.join("backup-tmp");
     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
@@ -315,10 +309,11 @@ pub fn restore(s3: &S3, data_dir: &Path) -> Result<Restored, String> {
     }
     let tenants = data_dir.join("telemetry");
     let mut out = Restored::default();
+    let s3 = s3.open()?;
     let keys = s3.list("")?;
     let mut fetch = |key: &str, path: PathBuf| -> Result<(), String> {
         let z = s3.get(key)?;
-        decompress_to(&z, &path).map_err(|e| format!("{key}: {e}"))?;
+        decompress_bounded(z, &path, MAX_RESTORED_FILE, MIN_FREE_BYTES).map_err(|e| format!("{key}: {e}"))?;
         out.files += 1;
         out.bytes += std::fs::metadata(&path).map_or(0, |m| m.len());
         Ok(())
@@ -448,10 +443,10 @@ mod tests {
         let z = zstd::bulk::compress(&raw, 3).unwrap();
         assert!(z.len() < 64 * 1024, "the bomb is small ({} bytes)", z.len());
         let path = dir.join("t.sqlite3");
-        let err = decompress_bounded(&z, &path, 8 << 20, 0).unwrap_err();
+        let err = decompress_bounded(z.as_slice(), &path, 8 << 20, 0).unwrap_err();
         assert!(err.to_string().contains("refusing"), "{err}");
         assert!(!path.exists() && !path.with_extension("restoring").exists());
-        decompress_bounded(&z, &path, 64 << 20, 0).unwrap();
+        decompress_bounded(z.as_slice(), &path, 64 << 20, 0).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 64 << 20);
         let _ = std::fs::remove_dir_all(&dir);
     }

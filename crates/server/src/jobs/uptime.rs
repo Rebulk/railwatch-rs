@@ -120,25 +120,36 @@ impl Turns {
     }
 }
 
-/// Runs until `shutdown` changes.
-pub async fn run_forever(control: Arc<Control>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    let policy = probe::Policy::from_env();
-    let limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
-    let running: Arc<Mutex<HashSet<i64>>> = Default::default();
-    let mut schedule = Schedule::default();
-    let mut turns = Turns::default();
-    let mut last_maintain = 0i64;
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {}
-            _ = shutdown.changed() => return,
+/// Per-server state retained across Laravel ticks. Each tick starts only
+/// the probes that fit in the global limit, preserving the round-robin order.
+pub(super) struct Probes {
+    policy: probe::Policy,
+    limit: Arc<tokio::sync::Semaphore>,
+    running: Arc<Mutex<HashSet<i64>>>,
+    schedule: Schedule,
+    turns: Turns,
+    last_maintain: i64,
+}
+
+impl Probes {
+    pub(super) fn new() -> Self {
+        Self {
+            policy: probe::Policy::from_env(),
+            limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
+            running: Default::default(),
+            schedule: Schedule::default(),
+            turns: Turns::default(),
+            last_maintain: 0,
         }
+    }
+
+    pub(super) async fn run(&mut self, control: &Arc<Control>) -> laravel::Result<()> {
+        let Self { policy, limit, running, schedule, turns, last_maintain } = self;
+        let policy = *policy;
         let now = time::now_micros();
         let c = control.clone();
-        let maintain = now / 1_000_000 - last_maintain >= MAINTAIN_EVERY_SECS;
-        let listed = tokio::task::spawn_blocking(move || {
+        let maintain = now / 1_000_000 - *last_maintain >= MAINTAIN_EVERY_SECS;
+        let listed = laravel::task::spawn_blocking(move || {
             let conn = c.conn();
             if maintain {
                 match uptime::maintain(&conn, now) {
@@ -153,19 +164,9 @@ pub async fn run_forever(control: Arc<Control>, mut shutdown: tokio::sync::watch
         })
         .await;
         if maintain {
-            last_maintain = now / 1_000_000;
+            *last_maintain = now / 1_000_000;
         }
-        let (monitors, accounts) = match listed {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "uptime: could not list monitors");
-                continue;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "uptime: monitor task failed");
-                continue;
-            }
-        };
+        let (monitors, accounts) = listed.map_err(super::scheduler::failed)?.map_err(super::scheduler::failed)?;
         let by_id: HashMap<i64, &uptime::Monitor> = monitors.iter().map(|m| (m.id, m)).collect();
         turns.retain(&accounts);
         let due = schedule.due(&monitors, now);
@@ -180,10 +181,10 @@ pub async fn run_forever(control: Arc<Control>, mut shutdown: tokio::sync::watch
             turns.started(id, accounts.get(&id).copied().unwrap_or(0));
             running.lock().unwrap().insert(id);
             let (c, req, run) = (control.clone(), m.request(), running.clone());
-            tokio::spawn(async move {
+            laravel::task::spawn(async move {
                 let at = time::now_micros();
                 let outcome = probe::check(&req, policy).await;
-                let recorded = tokio::task::spawn_blocking(move || uptime::record(&c.conn(), id, at, &outcome)).await;
+                let recorded = laravel::task::spawn_blocking(move || uptime::record(&c.conn(), id, at, &outcome)).await;
                 match recorded {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => tracing::error!(monitor = id, error = %e, "uptime: could not record a check"),
@@ -193,6 +194,7 @@ pub async fn run_forever(control: Arc<Control>, mut shutdown: tokio::sync::watch
                 drop(permit);
             });
         }
+        Ok(())
     }
 }
 

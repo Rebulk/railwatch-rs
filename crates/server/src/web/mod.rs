@@ -19,6 +19,7 @@ pub mod digest_mailer;
 pub mod document;
 pub mod env_pages;
 pub mod google_oauth2;
+mod identity;
 pub mod inertia;
 pub mod integrations;
 pub mod issues;
@@ -44,7 +45,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{OriginalUri, Request};
-use laravel::http::middleware::{ConvertEmptyStringsToNull, SpoofMethods, TrimStrings, TrustHosts};
+use laravel::http::middleware::{ConvertEmptyStringsToNull, HandleCors, LimitBody, LimitUploads, SpoofMethods, Timeout, TrimStrings, TrustHosts};
 use tower::ServiceExt;
 
 use crate::config::{Config, Signup};
@@ -63,7 +64,6 @@ pub struct WebState {
     pub readers: crate::dashboard::pool::ReadPools,
     /// Signs telemetry cursors (CursorPage); derived from secret_key_base.
     pub cursor_key: crate::dashboard::CursorKey,
-    pub cable: cable::Hub,
     pub mailer: Option<mailer::Mailer>,
     /// SessionsController: 30 sign-in attempts per 5 minutes per IP.
     pub sign_in_limit: FixedWindow<IpAddr>,
@@ -99,12 +99,13 @@ pub struct WebState {
 }
 
 impl WebState {
-    pub fn new(control: Arc<Control>, config: Config, tenants: Tenants, cable: cable::Hub) -> Result<WebState, String> {
+    pub fn new(control: Arc<Control>, config: Config, tenants: Tenants) -> Result<WebState, String> {
         let secret = config.secret()?;
         let keys = cookies::Keys::new(&secret);
         let cursor_key = crate::dashboard::CursorKey(cursor_key_bytes(&secret));
         let readers = crate::dashboard::pool::ReadPools::with_max(tenants.dir(), crate::dashboard::pool::PER_TENANT, config.max_read_connections);
-        let mailer = config.smtp.as_ref().map(mailer::Mailer::new).transpose()?;
+        control.configure_application(&config);
+        let mailer = config.smtp.as_ref().map(|_| mailer::Mailer::for_app(control.application())).transpose()?;
         let google_origin = config.google.as_ref().and_then(|g| {
             let u = reqwest::Url::parse(&google_oauth2::endpoints(g).authorize).ok()?;
             Some(u.origin().ascii_serialization())
@@ -117,7 +118,6 @@ impl WebState {
             readers,
             cursor_key,
             tenants,
-            cable,
             mailer,
             sign_in_limit: FixedWindow::with_window(30, Duration::from_secs(300)),
             sign_in_email_limit: FixedWindow::with_window(10, Duration::from_secs(300)),
@@ -158,11 +158,29 @@ pub async fn router(state: Arc<WebState>) -> Router {
     with_fallback(state, Router::new()).await
 }
 
-/// The dashboard's Laravel application, including its complete route table.
-pub fn dashboard_application(url: &str) -> laravel::Application {
+/// The HTTP kernel and services used by the dashboard and workers.
+pub fn application(url: &str, smtp: Option<&crate::config::Smtp>, path: &std::path::Path) -> laravel::Application {
+    let path = path.to_owned();
     // The embedded dashboard uses Railwatch configuration even when started
     // from another application's directory. Never load that app's .env.
-    laravel::Application::configure()
+    let builder = laravel::Application::configure()
+        .with_config(move |config, _| {
+            use laravel::config::database::ConnectionConfig;
+            use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteSynchronous};
+            // Use the same file as Control, including paths with URL metacharacters.
+            // Only Control::open creates or migrates the file. Readers use WAL.
+            let options = SqliteConnectOptions::new().filename(path).foreign_keys(true).busy_timeout(Duration::from_secs(5));
+            config.database.default = "control".into();
+            config.database.add_connection("control", ConnectionConfig::sqlite(options.clone().read_only(true)).max_connections(4));
+            // Single-statement model mutations share one connection. SQLite
+            // serializes them with Control's IMMEDIATE domain transactions.
+            let writer = options.synchronous(SqliteSynchronous::Normal);
+            config.database.add_connection("control_writes", ConnectionConfig::sqlite(writer).max_connections(1));
+        })
+        .with_services(crate::jobs::register)
+        .with_services(cable::register)
+        .with_events(cable::events)
+        .with_ticks(crate::jobs::ticks)
         .replace_env(Default::default())
         .with_env("APP_URL", url)
         .with_env("CACHE_STORE", "memory")
@@ -170,12 +188,39 @@ pub fn dashboard_application(url: &str) -> laravel::Application {
             // Railwatch handles virtual hosts, parses Rack parameters and
             // checks CSRF against the original HTTP method.
             middleware.web(|web| {
-                // The outer session layer already owns cookies and CSRF.
-                *web = laravel::http::MiddlewareGroup::new().with(laravel::http::layer(inertia::layer()));
+                *web = laravel::http::MiddlewareGroup::new()
+                    .with(redirect_host::RedirectHost)
+                    .with(proxy_auth::VerifyProxy)
+                    .with(session::BrowserSession)
+                    .with(laravel::http::layer(inertia::layer()));
             });
-            middleware.remove::<TrustHosts>().remove::<SpoofMethods>().remove::<TrimStrings>().remove::<ConvertEmptyStringsToNull>();
+            middleware.api(|api| {
+                // API and MCP handlers cap their own reads and encode a
+                // protocol-specific response on overflow.
+                api.append(redirect_host::RedirectHost).append(proxy_auth::VerifyProxy).append(LimitBody::none()).append(LimitUploads::none());
+            });
+            middleware.remove::<HandleCors>().remove::<TrustHosts>().remove::<SpoofMethods>().remove::<TrimStrings>().remove::<ConvertEmptyStringsToNull>();
         })
         .with_routing(|routing, _| {
+            routing.routes(crate::http::routes);
+            routing.api_prefix("").api(|route| {
+                // A blocking mutation cannot be cancelled by dropping the HTTP
+                // future. Never tell a client to retry a still-committing write.
+                route.middleware(Timeout::none()).group(|route| {
+                    mcp::routes(route);
+                    api::routes(route);
+                });
+                status_page::routes(route);
+                route.get("/cable", cable::upgrade);
+                route.get("/vite/{*path}", controllers::asset);
+                route.get("/source", || async { (axum::http::StatusCode::SEE_OTHER, [(axum::http::header::LOCATION, crate::SOURCE_URL)]) });
+                route.get("/icon.png", controllers::icon);
+                route.get("/icon.svg", controllers::icon);
+                // The embedded client beacons visits. Railwatch does not
+                // monitor itself, so acknowledge them without recording.
+                route.post("/railwatch/beacon", || async { axum::http::StatusCode::NO_CONTENT });
+                route.post("/beacon", || async { axum::http::StatusCode::NO_CONTENT });
+            });
             routing.web(|route| {
                 controllers::routes(route);
                 env_pages::routes(route);
@@ -185,65 +230,45 @@ pub fn dashboard_application(url: &str) -> laravel::Application {
                 sessions_oauth::routes(route);
                 uptime::routes(route);
             });
-        })
-        .create()
+        });
+    mailer::configure(builder, smtp).create()
 }
 
-/// Only the web group belongs to the dashboard. Laravel also registers
-/// framework endpoints (such as workflow resume) outside that group.
-pub fn dashboard_routes(app: &laravel::Application) -> impl Iterator<Item = &laravel::routing::RouteInfo> {
-    let layer = std::any::type_name::<::inertia::axum::InertiaLayer>();
-    app.routes().iter().filter(move |route| route.middleware.iter().any(|name| name == layer))
+/// Include the Laravel web and API groups only. Framework-internal
+/// endpoints and working-directory files are not part of Railwatch.
+pub fn mounted_routes(app: &laravel::Application) -> impl Iterator<Item = &laravel::routing::RouteInfo> {
+    let mounted = std::any::type_name::<proxy_auth::VerifyProxy>();
+    app.routes().iter().filter(move |route| route.middleware.iter().any(|name| name == mounted))
 }
 
 async fn with_fallback(state: Arc<WebState>, fallback: Router) -> Router {
-    let mounted = !state.config.base_path.is_empty();
-
-    let app = dashboard_application(&state.config.url);
+    let app = state.control.application();
     app.boot().await.expect("boot Railwatch dashboard");
     // Unmatched paths belong to the ingest service. Never serve public/
     // from the working directory of a self-hosted binary.
     let mut paths = matchit::Router::new();
-    for path in dashboard_routes(&app).map(|r| &r.uri).collect::<std::collections::BTreeSet<_>>() {
-        paths.insert(path.clone(), ()).expect("valid dashboard route");
+    for path in mounted_routes(app).map(|r| &r.uri).collect::<std::collections::BTreeSet<_>>() {
+        if path != "/beacon" || !state.config.base_path.is_empty() {
+            paths.insert(path.clone(), ()).expect("valid Railwatch route");
+        }
     }
     let paths = Arc::new(paths);
-    let pages = session::layer(app.into_router(), state.clone());
-    let router = Router::new()
-        // McpController: bearer-token auth, outside the session layer.
-        .merge(mcp::routes())
-        // /api/v1, the same tokens.
-        .merge(api::routes())
-        // Public status pages: no session, no cookies (status_page.rs).
-        .merge(status_page::routes())
-        .route("/cable", axum::routing::get(cable::upgrade))
-        .route("/vite/{*path}", axum::routing::get(controllers::asset))
-        // The source of this server (the license's notice).
-        .route("/source", axum::routing::get(|| async { axum::response::Redirect::to(crate::SOURCE_URL) }))
-        .route("/icon.png", axum::routing::get(controllers::icon))
-        .route("/icon.svg", axum::routing::get(controllers::icon))
-        // The dashboard's own browser client (lib/railwatch.ts) beacons its page
-        // visits here. Rails cloud records them through the mounted gem engine;
-        // this server does not monitor itself, so it answers like the gem's
-        // BeaconController with beacon_enabled off: 204, nothing stored.
-        .route("/railwatch/beacon", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }));
-    // Mounted at /railwatch, the bundle's hard-coded /railwatch/beacon
-    // arrives here as /beacon.
-    let router = if mounted { router.route("/beacon", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT })) } else { router };
-    // Laravel wraps its entire kernel in an Axum fallback service. Dispatch
-    // only registered paths to it, before entering any browser middleware.
-    // Matching without extracting params lets Laravel extract them once.
-    let pages = browser_layers(pages, &state);
-    browser_layers(router.with_state(state.clone()), &state).fallback(move |request: Request| {
-        let service = if paths.at(request.uri().path()).is_ok() { pages.clone() } else { fallback.clone() };
+    let pages = app.clone().into_router();
+    Router::new().fallback(move |mut request: Request| {
+        let service = if paths.at(request.uri().path()).is_ok() {
+            api::prepare_wire_request(&mut request);
+            let ip = state.client_ip(&request);
+            if state.config.trust_proxy {
+                mcp::capture_scheme(&mut request);
+            }
+            request.extensions_mut().insert(crate::http::ClientAddress(ip));
+            request.extensions_mut().insert(state.clone());
+            pages.clone()
+        } else {
+            fallback.clone()
+        };
         service.oneshot(request)
     })
-}
-
-fn browser_layers(router: Router, state: &Arc<WebState>) -> Router {
-    router
-        .layer(axum::middleware::from_fn_with_state(state.clone(), proxy_auth::layer))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), redirect_host::layer))
 }
 
 /// Only browser routes move under the mount. The ingest service always

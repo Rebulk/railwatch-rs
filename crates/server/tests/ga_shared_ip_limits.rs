@@ -67,7 +67,7 @@ fn one_tenants_ingest_never_uses_up_another_tenants_shared_address_limit() {
                 cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             });
             let listener = tokio::net::TcpListener::from_std(l).unwrap();
-            axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(listener, http::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
     std::thread::sleep(Duration::from_millis(200));
@@ -105,7 +105,7 @@ async fn one_tokens_mcp_calls_never_use_up_another_tokens_shared_address_limit()
     let (alice, bob) = (token("alice@a.test"), token("bob@b.test"));
     let (tx, _rx) = followups::channel();
     let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(60), tx);
-    let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).unwrap());
+    let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, web::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
