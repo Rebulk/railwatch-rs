@@ -26,7 +26,6 @@ set -euo pipefail
 VERSION=${1:?usage: bin/release vX.Y.Z}
 printf '%s' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' \
   || { echo "bin/release: version must look like v1.2.3 (semver, optional -prerelease)" >&2; exit 2; }
-IMAGE=ghcr.io/rust-cross/cargo-zigbuild@sha256:d8313491ec5798de0633fdc1c5753761bff79967bea69076020dc78121b2cca8
 TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
 REPO=${RAILWATCH_REPO:-Rebulk/railwatch-rs}
 
@@ -44,6 +43,7 @@ for f in LICENSE THIRD-PARTY-LICENSES; do
   [ -s "$root/$f" ] || { echo "bin/release: $f is missing (THIRD-PARTY-LICENSES: bin/third-party-licenses)" >&2; exit 1; }
 done
 
+IMAGE=$(docker build --quiet --load - < "$root/deploy/release.Dockerfile")
 mkdir -p "$cache"/{registry,git,target,home} "$out"
 # __DATE__ "Mmm dd yyyy" / __TIME__ "hh:mm:ss" of the commit (UTC) for C
 # code, through a forced include (cc-rs splits CFLAGS on spaces, so the

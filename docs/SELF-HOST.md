@@ -671,13 +671,11 @@ the signature to that tag's run of the release workflow, triggered by the
 tag push (a manual dispatch never publishes), in this repository.
 
 **Reproducible.** `bin/release vX.Y.Z` is the whole build: a
-digest-pinned cargo-zigbuild image (Rust 1.93 + zig as the musl linker,
+digest-pinned cargo-zigbuild base with Rust 1.99.1 (Zig as the musl linker,
 both arches from one x86_64 host), `--locked`, paths remapped,
 `SOURCE_DATE_EPOCH` = the commit time (also pinned into C's
-`__DATE__`/`__TIME__`, which mimalloc embeds), normalized tarballs. Two
-runs with empty caches gave identical `SHA256SUMS`, and so did the GitHub
-workflow run locally under `act` against a local `bin/release` of the same
-commit. To check a release: `git checkout vX.Y.Z && SOURCE_DATE_EPOCH=$(git
+`__DATE__`/`__TIME__`, which mimalloc embeds), normalized tarballs.
+To check a release: `git checkout vX.Y.Z && SOURCE_DATE_EPOCH=$(git
 log -1 --format=%ct) RAILWATCH_REPO=Rebulk/railwatch-rs bin/release vX.Y.Z
 && diff dist/vX.Y.Z/SHA256SUMS <downloaded SHA256SUMS>`. (The frontend is
 built by Vite first; its output is deterministic for a given lockfile.)
@@ -697,8 +695,9 @@ docker build -t rwi-vps:ubuntu24 - < bench/install/vps.Dockerfile
 bench/install/pebble_proof.sh dist/v0.0.0-test.1           # install, verified TLS, renewal, backups, re-run
 bin/release v0.0.0-test.2                                  # a second release to upgrade to
 # a static rw-load for the VPS container (into dist/tools/rw-load):
+builder=$(docker build --quiet --load - < deploy/release.Dockerfile)
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/target/zig \
-  ghcr.io/rust-cross/cargo-zigbuild@sha256:d8313491ec5798de0633fdc1c5753761bff79967bea69076020dc78121b2cca8 \
+  "$builder" \
   cargo zigbuild --release -p railwatch-load --target x86_64-unknown-linux-musl
 mkdir -p dist/tools && cp target/zig/x86_64-unknown-linux-musl/release/rw-load dist/tools/
 bench/install/upgrade_proof.sh dist/v0.0.0-test.1 dist/v0.0.0-test.2 10 4
