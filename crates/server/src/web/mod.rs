@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{OriginalUri, Request};
 use laravel::http::middleware::{ConvertEmptyStringsToNull, SpoofMethods, TrimStrings, TrustHosts};
 use tower::ServiceExt;
 
@@ -250,11 +250,21 @@ fn browser_layers(router: Router, state: &Arc<WebState>) -> Router {
 /// sees the original root path and never receives proxy credentials.
 pub async fn mounted(state: Arc<WebState>, fallback: Router) -> Router {
     let fallback = fallback.layer(axum::middleware::map_request(|mut req: Request| async move {
+        // A dashboard mount can overlap an ingest prefix (e.g. /api).
+        // Undo nest's path stripping before the ingest service dispatches.
+        if let Some(OriginalUri(uri)) = req.extensions().get::<OriginalUri>().cloned() {
+            *req.uri_mut() = uri;
+        }
         req.headers_mut().remove(proxy_auth::HEADER);
         req
     }));
     let base_path = state.config.base_path.clone();
-    if base_path.is_empty() { with_fallback(state, fallback).await } else { Router::new().nest(&base_path, router(state).await).fallback_service(fallback) }
+    if base_path.is_empty() {
+        with_fallback(state, fallback).await
+    } else {
+        let pages = with_fallback(state, fallback.clone()).await;
+        Router::new().nest(&base_path, pages).fallback_service(fallback)
+    }
 }
 
 /// The telemetry cursor signing key (CursorPage's message_verifier).

@@ -477,12 +477,21 @@ fn sentry_dsn_token_and_native_ingest_token_are_strictly_isolated() {
 
 #[test]
 fn full_mounted_server_routes_sentry_envelope_past_web_api() {
+    check_envelope_routing("");
+}
+
+#[test]
+fn dashboard_mounted_at_api_keeps_root_envelope_ingestion() {
+    check_envelope_routing("/api");
+}
+
+fn check_envelope_routing(base_path: &str) {
     let dir = std::env::temp_dir().join(format!("rw-sentry-mounted-{}-{}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&dir).unwrap();
     let _guard = TempDir(dir.clone());
     let mut cfg = railwatch_server::config::Config::load().expect("config");
     cfg.data_dir = dir.clone();
-    cfg.base_path.clear();
+    cfg.base_path = base_path.into();
     cfg.secret_key_base = Some("a".repeat(64));
     let control = Arc::new(Control::open_with(&cfg.control_path(), true).unwrap());
     let token = control::new_token();
@@ -537,7 +546,11 @@ fn full_mounted_server_routes_sentry_envelope_past_web_api() {
     let (v1_opt, _, _) = request(addr, "OPTIONS", "/api/v1/envelope/", &[], b"");
     assert_eq!(v1_opt, 404);
 
-    // /api/v1 still routes to the REST API (returns 401 JSON without an API token).
-    let (api_status, _, _) = request(addr, "GET", "/api/v1/me", &[], b"");
+    // Sign-in and the REST API move with the dashboard. Health stays at the root.
+    assert_eq!(request(addr, "GET", &format!("{base_path}/sign_in"), &[], b"").0, 200);
+    if !base_path.is_empty() {
+        assert_eq!(request(addr, "GET", &format!("{base_path}/up"), &[], b"").0, 404, "health stays at the root");
+    }
+    let (api_status, _, _) = request(addr, "GET", &format!("{base_path}/api/v1/me"), &[], b"");
     assert_eq!(api_status, 401);
 }
