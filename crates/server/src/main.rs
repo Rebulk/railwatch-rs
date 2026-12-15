@@ -1413,6 +1413,10 @@ fn serve() -> ExitCode {
                 std::process::exit(1);
             }
         }
+        if let Err(error) = control.configure_application(&cfg).boot().await {
+            eprintln!("railwatch: booting Laravel: {error}");
+            std::process::exit(1);
+        }
         // Telemetry left on disk by environments deleted before slugs were
         // retired on delete: those slugs are never given out again either.
         match control.with(|c| control::retire_unowned(c, control::storage_names(&cfg.tenants_dir(), &cfg.data_dir.join("sourcemaps")))) {
@@ -1485,9 +1489,8 @@ fn serve() -> ExitCode {
             let w = Arc::new(railwatch_server::security::watcher::SecurityWatcher::new(control.clone(), cfg.tenants_dir(), policy.clone(), cfg.pages_url()));
             tokio::spawn(w.run_forever(jobs_stopped.clone()))
         });
-        let hub = web::cable::Hub::new();
-        let followups_task = tokio::spawn(followups::run_with(control.clone(), followups_rx, Some(hub.clone()), Some(jobs.background.clone())));
-        let web_state = match WebState::new(control, cfg.clone(), tenants.clone(), hub) {
+        let followups_task = tokio::spawn(followups::run_with(control.clone(), followups_rx, true, Some(jobs.background.clone())));
+        let web_state = match WebState::new(control, cfg.clone(), tenants.clone()) {
             Ok(mut s) => {
                 s.readers = readers;
                 Arc::new(s)
@@ -1609,7 +1612,7 @@ fn serve() -> ExitCode {
         if cfg.trusted_proxy_secret.is_some() {
             tracing::warn!("trusted proxy auth on: a request signed with trusted_proxy_secret_file's secret is whoever it names");
         }
-        let app = web::mounted(web_state, http::router(state.clone())).await;
+        let app = web::mounted(web_state, http::router(state.clone()).await).await;
         let app = railwatch_server::serve::source_link(railwatch_server::serve::hsts(app, cfg.hsts()));
         let listener = railwatch_server::tls::Listener::new(listener, tls);
         match socket {
@@ -1629,6 +1632,7 @@ fn serve() -> ExitCode {
 
         // In-flight requests have finished; drain the writers (they commit
         // what was queued), then the follow-ups (final usage flush).
+        web::mailer::drain(state.control.application()).await;
         tracing::info!("draining tenant writers");
         drop(state);
         tokio::task::spawn_blocking(move || tenants.shutdown()).await.ok();

@@ -11,6 +11,11 @@
 //! so deep filenames could otherwise make any number of them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use laravel::config::filesystems::LocalDisk;
+use laravel::storage::{self, Bytes};
+use tokio::sync::Mutex;
 
 /// Bytes of source maps one environment may keep.
 pub const MAX_ENV_BYTES: u64 = 200 * 1024 * 1024;
@@ -96,11 +101,11 @@ fn deploys(env_dir: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
 /// pruned the same oldest deploy, and the losers failed on its half-deleted
 /// directory; the byte check could also pass for several at once (PR #107
 /// review M1). Uploads of one environment are serial; others run alongside.
-fn env_lock(slug: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+fn env_lock(slug: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
     // Unused entries go (only the map holds them), so the map stays small.
-    locks.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    locks.retain(|_, l| Arc::strong_count(l) > 1);
     locks.entry(slug.to_string()).or_default().clone()
 }
 
@@ -133,32 +138,77 @@ pub enum Refused {
 /// A map that cannot fit even with every other deploy gone is refused
 /// before anything is pruned.
 #[allow(clippy::too_many_arguments)]
-pub fn store(
+pub async fn store(
     sourcemaps_dir: &Path,
     slug: &str,
     deploy: &str,
     filename: &str,
-    body: &[u8],
+    body: Bytes,
     max_bytes: u64,
     max_deploys: usize,
     max_entries: u64,
-) -> Result<Result<(), Refused>, std::io::Error> {
+) -> laravel::Result<Result<(), Refused>> {
     let lock = env_lock(slug);
-    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let env_dir = sourcemaps_dir.join(slug);
+    let this = env_dir.join(deploy);
+    let filename = format!("{filename}.map");
+    let path = this.join(&filename);
+    let slug = slug.to_owned();
+    let new = body.len() as u64;
+    // A disconnected request drops the handle, but the Laravel task keeps
+    // the lock through pruning, atomic publication and updating .touched.
+    laravel::task::spawn(async move {
+        let _held = lock.lock().await;
+        let deploy_dir = this.clone();
+        let ready = laravel::task::spawn_blocking(move || prepare(&slug, env_dir, this, path, new, max_bytes, max_deploys, max_entries)).await??;
+        if let Err(refused) = ready {
+            return Ok(Err(refused));
+        }
+        let root = std::path::absolute(deploy_dir)?;
+        let disk = storage::build(LocalDisk::new(&root))?;
+        if filename.split('/').any(|part| part.starts_with(".laravel-storage-")) {
+            // This prefix is reserved by Disk, but was always legal on the
+            // wire. Publish under a neutral name beside the final file.
+            let dest = root.join(&filename);
+            let dir = dest.parent().expect("a map has a deploy directory");
+            let tmp = format!(".rw-{}.tmp", uuid::Uuid::new_v4());
+            storage::build(LocalDisk::new(dir))?.put(&tmp, body).await?;
+            let staged = dir.join(tmp);
+            laravel::task::spawn_blocking(move || {
+                std::fs::rename(&staged, dest).inspect_err(|_| {
+                    let _ = std::fs::remove_file(staged);
+                })
+            })
+            .await??;
+        } else {
+            disk.put(&filename, body).await?;
+        }
+        disk.put(TOUCHED, "").await?;
+        Ok(Ok(()))
+    })
+    .await?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    slug: &str,
+    env_dir: PathBuf,
+    this: PathBuf,
+    path: PathBuf,
+    new: u64,
+    max_bytes: u64,
+    max_deploys: usize,
+    max_entries: u64,
+) -> std::io::Result<Result<(), Refused>> {
     if destroyed().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&env_dir) {
         return Ok(Err(Refused::Deleted));
     }
-    let this = env_dir.join(deploy);
-    let path = this.join(format!("{filename}.map"));
-    // The map is written to a temporary name beside it before the rename;
-    // refuse one whose temporary name the filesystem cannot hold before
-    // anything (an older deploy's maps included) is deleted.
+    // Keep the wire limit from the old .map.tmp writer. Check it before
+    // pruning even though the disk chooses its own short temporary name.
     if path.with_extension("map.tmp").file_name().is_some_and(|n| n.len() > MAX_NAME_BYTES) {
         return Ok(Err(Refused::NameTooLong));
     }
     let replaced = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let new = body.len() as u64;
     // The entries this upload adds: the directories of its path that do
     // not exist yet (the deploy's own included), the map, and .touched.
     let missing = |p: &Path| u64::from(std::fs::symlink_metadata(p).is_err());
@@ -187,11 +237,6 @@ pub fn store(
         }
         tracing::info!(tenant = slug, deploy = %old.file_name().unwrap_or_default().to_string_lossy(), "source maps: pruned an older deploy's maps");
     }
-    std::fs::create_dir_all(path.parent().expect("a map has a deploy directory"))?;
-    let tmp = path.with_extension("map.tmp");
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)?;
-    std::fs::write(this.join(TOUCHED), b"")?;
     Ok(Ok(()))
 }
 
@@ -200,7 +245,7 @@ pub fn destroy(sourcemaps_dir: &Path, slug: &str) {
     // Under the upload lock, so an upload in flight either finished before
     // this or sees the slug destroyed and writes nothing.
     let lock = env_lock(slug);
-    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _held = lock.blocking_lock();
     let dir = sourcemaps_dir.join(slug);
     destroyed().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(dir.clone());
     match std::fs::remove_dir_all(&dir) {
@@ -213,6 +258,80 @@ pub fn destroy(sourcemaps_dir: &Path, slug: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app() -> &'static laravel::Application {
+        static APP: std::sync::OnceLock<laravel::Application> = std::sync::OnceLock::new();
+        APP.get_or_init(|| laravel::Application::configure().replace_env(Default::default()).create())
+    }
+
+    // The quota tests also call store from several independent OS threads.
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        root: &Path,
+        slug: &str,
+        deploy: &str,
+        filename: &str,
+        body: &[u8],
+        bytes: u64,
+        deploys: usize,
+        entries: u64,
+    ) -> laravel::Result<Result<(), Refused>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(app().scope(async || super::store(root, slug, deploy, filename, Bytes::copy_from_slice(body), bytes, deploys, entries).await))
+    }
+
+    #[test]
+    fn existing_names_including_reserved_segments_are_replaced_atomically() {
+        let root = std::env::temp_dir().join(format!("rw-sm-{}", crate::control::base58(8)));
+        let deploy = ".laravel-storage-release";
+        for name in ["assets/app.js", ".laravel-storage-dir/a.js", "assets/.laravel-storage-a.js"] {
+            for bytes in [b"old", b"new"] {
+                assert_eq!(store(&root, "e", deploy, name, bytes, 1024, 1, MAX_ENV_ENTRIES).unwrap(), Ok(()));
+                assert_eq!(std::fs::read(root.join("e").join(deploy).join(format!("{name}.map"))).unwrap(), bytes);
+            }
+        }
+        assert_eq!(usage(&root.join("e")).entries, 7, "deploy, marker, two directories and three maps");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_waiter_does_not_abandon_the_upload_or_its_lock() {
+        let root = std::env::temp_dir().join(format!("rw-sm-{}", crate::control::base58(8)));
+        let slug = crate::control::base58(8);
+        let lock = env_lock(&slug);
+        let hold = lock.lock().await;
+        app()
+            .scope(async || {
+                let mut request = Box::pin(super::store(&root, &slug, "deploy", "a.js", Bytes::from_static(b"{}"), 1024, 1, 10));
+                // Poll through dispatch, then disconnect before quota accounting.
+                assert!(futures_util::poll!(&mut request).is_pending());
+                drop(request);
+            })
+            .await;
+        drop(hold);
+        let deploy = root.join(&slug).join("deploy");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !deploy.join(TOUCHED).exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _done = lock.lock().await;
+        assert_eq!(std::fs::read(deploy.join("a.js.map")).unwrap(), b"{}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlong_names_are_rejected_before_pruning() {
+        let root = std::env::temp_dir().join(format!("rw-sm-{}", crate::control::base58(8)));
+        assert_eq!(store(&root, "e", "old", "a.js", b"{}", 1024, 1, 10).unwrap(), Ok(()));
+        let name = "x".repeat(MAX_NAME_BYTES - ".map.tmp".len() + 1);
+        assert_eq!(store(&root, "e", "new", &name, b"{}", 1024, 1, 10).unwrap(), Err(Refused::NameTooLong));
+        assert!(root.join("e/old/a.js.map").exists());
+        assert!(!root.join("e/new").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn older_deploys_are_pruned_and_an_environment_cannot_pass_its_cap() {

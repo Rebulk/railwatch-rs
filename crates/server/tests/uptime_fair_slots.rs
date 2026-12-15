@@ -5,7 +5,7 @@
 //! answers, so one account with more slow monitors than slots kept every
 //! monitor with a higher id, in any account, from ever being checked.
 //!
-//! The real `run_forever` loop against two loopback servers: one accepts
+//! The real Laravel scheduler against two loopback servers: one accepts
 //! connections and never answers, one answers 200 at once. Dummy data,
 //! loopback only. Real time: about 12 s.
 
@@ -79,7 +79,10 @@ fn one_accounts_slow_monitors_do_not_keep_another_accounts_monitor_from_being_ch
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let looping = rt.spawn(railwatch_server::jobs::uptime::run_forever(control.clone(), stopped));
+    let tenants = dir.join("tenants");
+    std::fs::create_dir_all(&tenants).unwrap();
+    let jobs = railwatch_server::jobs::start(control.clone(), tenants.clone());
+    let looping = rt.spawn(railwatch_server::jobs::scheduler(control.clone(), jobs.background, tenants, stopped));
     let checked =
         |id: i64| -> Option<i64> { control.with(|x| x.query_row("SELECT last_checked_at FROM uptime_monitors WHERE id = ?", [id], |r| r.get(0))).unwrap() };
     let slow_checked = || slow_ids.iter().filter(|id| checked(**id).is_some()).count();
@@ -95,6 +98,9 @@ fn one_accounts_slow_monitors_do_not_keep_another_accounts_monitor_from_being_ch
     let other_status = status(other);
     let _ = stop.send(true);
     rt.block_on(looping).unwrap();
+    for thread in jobs.threads {
+        thread.join().unwrap();
+    }
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 

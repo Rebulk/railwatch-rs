@@ -46,12 +46,11 @@ pub async fn deliver_pass(control: &Arc<Control>, tenants_dir: &Path) -> Result<
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     let n = claimed.len();
-    let smtp = control.alerting().and_then(|a| a.smtp.clone());
     let deliver = delivering(control);
     let results = futures_join(claimed.into_iter().map(|ctx| {
-        let smtp = smtp.clone();
+        let control = control.clone();
         async move {
-            let r = if ctx.enabled && deliver { delivery::deliver(&ctx, smtp.as_ref()).await.map(|_| "sent") } else { Ok("skipped") };
+            let r = if ctx.enabled && deliver { delivery::deliver(&ctx, &control).await.map(|_| "sent") } else { Ok("skipped") };
             (ctx, r)
         }
     }))
@@ -100,8 +99,7 @@ pub async fn deliver_test(control: &Arc<Control>, integration_id: i64) -> Result
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    let smtp = control.alerting().and_then(|a| a.smtp.clone());
-    let result = if ctx.enabled && delivering(control) { delivery::deliver(&ctx, smtp.as_ref()).await.map(|_| "sent") } else { Ok("skipped") };
+    let result = if ctx.enabled && delivering(control) { delivery::deliver(&ctx, control).await.map(|_| "sent") } else { Ok("skipped") };
     let c = control.clone();
     let r2 = result.clone();
     tokio::task::spawn_blocking(move || {

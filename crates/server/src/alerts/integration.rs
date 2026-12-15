@@ -11,16 +11,20 @@
 //! A column Rails encrypted (`{"p":..,"h":..}`) cannot be read here; such an
 //! integration fails delivery with a message saying to re-enter it.
 
+use std::sync::LazyLock;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
+use laravel::validation::Rules;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use super::outbound_http::{self, Kind};
 use crate::config::Smtp;
+use crate::control::validation::{form_errors, inclusion, nonempty};
 
 /// Integration::KINDS less Linear, which is not ported (its delivery, OAuth
 /// and sync are out of the spike); a linear row imported from Rails still
@@ -193,13 +197,8 @@ pub const RECIPIENT_INVALID: &str = "to is not a valid email address";
 /// Integration's validations: kind inclusion, name presence,
 /// settings_present, destination_safe. Errors keyed by attribute.
 pub fn validate(kind: &str, name: &str, settings: &Map<String, Value>) -> Vec<(String, String)> {
-    let mut errors = Vec::new();
-    if !KINDS.contains(&kind) {
-        errors.push(("kind".into(), "is not included in the list".into()));
-    }
-    if name.trim().is_empty() {
-        errors.push(("name".into(), "can't be blank".into()));
-    }
+    static RULES: LazyLock<Rules> = LazyLock::new(|| Rules::new().field("kind", inclusion(KINDS.iter().copied())).field("name", [nonempty()]));
+    let mut errors = form_errors(&RULES, [("kind", kind.into()), ("name", name.trim().into())]);
     let required: &[&str] = match kind {
         "email" => &["to"],
         "slack" => &["webhook_url"],

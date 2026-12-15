@@ -32,7 +32,7 @@ fn deleting_a_busy_environment_does_not_hold_the_async_runtime() {
     let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx);
     let slug = "busy-web-production";
     tenants.ensure(slug).unwrap();
-    let state = Arc::new(WebState::new(control, cfg.clone(), tenants.clone(), web::cable::Hub::new()).unwrap());
+    let state = Arc::new(WebState::new(control, cfg.clone(), tenants.clone()).unwrap());
 
     // The writer opens, then its next job waits on a write lock this test
     // holds on the meta file: it is busy for as long as the lock is held.

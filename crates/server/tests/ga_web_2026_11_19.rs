@@ -143,7 +143,7 @@ fn start(name: &str, signup: &str, proxy: bool) -> Server {
     let addr = rt.block_on(async {
         let (tx, _rx) = followups::channel();
         let tenants = Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx);
-        let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).expect("web state"));
+        let state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants).expect("web state"));
         let app = web::router(state.clone()).await.into_make_service_with_connect_info::<SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -579,11 +579,15 @@ struct Ws(TcpStream);
 
 impl Ws {
     fn open(s: &Server, cookies: &HashMap<String, String>) -> Ws {
+        Self::open_with(s, cookies, "")
+    }
+
+    fn open_with(s: &Server, cookies: &HashMap<String, String>, extra: &str) -> Ws {
         let mut c = TcpStream::connect(s.addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let cookie: Vec<String> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let req = format!(
-            "GET /cable HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: actioncable-v1-json\r\nCookie: {}\r\n\r\n",
+            "GET /cable HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: actioncable-v1-json\r\nCookie: {}\r\n{extra}\r\n",
             s.addr,
             cookie.join("; ")
         );
@@ -659,6 +663,77 @@ impl Ws {
             Err(e) => panic!("reading the socket: {e} (a timeout is not a close)"),
         }
     }
+}
+
+#[test]
+fn cable_keeps_a_proxied_member_in_the_bound_account() {
+    let s = start("cable-proxy", "open", true);
+    let (host, _, other_app, _) = proxy_fixture(&s);
+    let host_app = one(&s, "SELECT id FROM applications WHERE account_id = ?", [host]);
+    let (bound, _) = s.control.tx(|tx| control::create_environment(tx, host_app, "production")).unwrap();
+    let (other, _) = s.control.tx(|tx| control::create_environment(tx, other_app, "production")).unwrap();
+    let exp = railwatch_server::time::now_micros() / 1_000_000 + 60;
+    let signature = proxy_auth::sign(PROXY_SECRET, &json!({"email":"boss@other.test","name":"Boss","role":"member","exp":exp}));
+    let headers = format!("{}: {signature}\r\n", proxy_auth::HEADER);
+    let mut ws = Ws::open_with(&s, &HashMap::new(), &headers);
+    assert_eq!(ws.recv().unwrap()["type"], "welcome");
+    for (env, expected) in [(bound, "confirm_subscription"), (other, "reject_subscription")] {
+        let identifier = json!({"channel": "EnvironmentChannel", "id": env}).to_string();
+        ws.send(&json!({"command": "subscribe", "identifier": identifier}).to_string()).unwrap();
+        assert_eq!(ws.recv().unwrap()["type"], expected);
+    }
+}
+
+/// Send committed batches through the Laravel listener and check the
+/// actual wire messages, including reauthorization after session removal.
+#[test]
+fn cable_delivers_committed_counts_and_rechecks_access_before_transmitting() {
+    let s = start("cable-ingested", "open", false);
+    let (account, alice, _, password) = acme(&s);
+    let app = s.control.tx(|tx| control::insert_application(tx, account, "Shop", "shop", "SHOP", None, "main")).unwrap();
+    let mut browser = Browser::default();
+    browser.sign_in(&s, "alice@acme.test", &password);
+    let mut ws = Ws::open(&s, &browser.jar);
+    assert_eq!(ws.recv().unwrap()["type"], "welcome");
+
+    let mut subscribe = |name: &str| {
+        let (env, _) = s.control.tx(|tx| control::create_environment(tx, app, name)).unwrap();
+        let identifier = json!({"channel": "EnvironmentChannel", "id": env}).to_string();
+        ws.send(&json!({"command": "subscribe", "identifier": identifier}).to_string()).unwrap();
+        assert_eq!(ws.recv().unwrap()["type"], "confirm_subscription");
+        (env, identifier)
+    };
+    let (env, first) = subscribe("production");
+    let (other, second) = subscribe("staging");
+    let commit = |env_id| {
+        let (tx, rx) = followups::channel();
+        tx.send(followups::Followup {
+            env_id,
+            slug: s.control.find(env_id).unwrap().unwrap().slug,
+            accepted: 3,
+            committed_at_micros: railwatch_server::time::now_micros(),
+            rollup_buckets: vec![],
+            session_buckets: vec![],
+            exception_ids: vec![],
+            counts: vec![("request".into(), 3)],
+            receipted: false,
+            rolled_ids: vec![],
+            servers: vec![],
+            security_events: false,
+        });
+        drop(tx);
+        s._rt.block_on(followups::run_with(s.control.clone(), rx, true, None));
+    };
+
+    commit(env);
+    let update = ws.recv().unwrap();
+    assert_eq!(update["identifier"], first);
+    assert_eq!(update["message"]["event"], "ingested");
+    assert_eq!(update["message"]["counts"], json!({"request":3}));
+    assert!(update["message"]["at"].as_str().unwrap().ends_with('Z'));
+    s.control.with(|c| c.execute("DELETE FROM sessions WHERE user_id = ?", [alice])).unwrap();
+    commit(other);
+    assert_eq!(ws.recv().unwrap(), json!({"type":"reject_subscription","identifier": second}));
 }
 
 /// One socket cannot pile up subscriptions: an identifier is at most 256

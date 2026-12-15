@@ -63,7 +63,8 @@ async fn mounted_under_a_base_path_behind_a_trusted_proxy() {
         std::env::set_var("RAILWATCH_TRUSTED_PROXY_SECRET_FILE", secret_file.to_str().unwrap());
         std::env::remove_var("RAILWATCH_CONFIG");
     }
-    let cfg = Config::load().expect("config");
+    let mut cfg = Config::load().expect("config");
+    cfg.trust_proxy = true;
     assert_eq!(cfg.base_path, "/railwatch");
     let control = Arc::new(Control::open(&cfg.control_path()).expect("control"));
     let (app_id, env_id, token) = {
@@ -92,28 +93,43 @@ async fn mounted_under_a_base_path_behind_a_trusted_proxy() {
         cpu: Arc::new(tokio::sync::Semaphore::new(2)),
         disk: Default::default(),
     });
-    let web_state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants, web::cable::Hub::new()).expect("web state"));
-    // What every route sees of the header: proxy_auth::layer removes it.
-    let echo = axum::Router::new()
-        .route("/echo", axum::routing::get(|h: axum::http::HeaderMap| async move { if h.contains_key(proxy_auth::HEADER) { "leaked" } else { "stripped" } }))
-        .layer(axum::middleware::from_fn_with_state(web_state.clone(), proxy_auth::layer))
-        .with_state(web_state.clone());
+    let web_state = Arc::new(WebState::new(control.clone(), cfg.clone(), tenants).expect("web state"));
+    // Exercise the real Laravel middleware with a handler that reports
+    // whether the proxy header reached it.
+    async fn echo_app(state: Arc<WebState>) -> axum::Router {
+        let app = laravel::Application::configure()
+            .replace_env(Default::default())
+            .with_middleware(|middleware, _| {
+                middleware.remove::<laravel::http::middleware::TrustHosts>();
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|routes| {
+                    routes
+                        .get("/echo", |h: axum::http::HeaderMap| async move { if h.contains_key(proxy_auth::HEADER) { "leaked" } else { "stripped" } })
+                        .middleware(proxy_auth::VerifyProxy);
+                });
+            })
+            .create();
+        app.boot().await.unwrap();
+        let kernel = app.into_router().layer(axum::Extension(state));
+        axum::Router::new()
+            .route("/echo", axum::routing::get(move |req: axum::extract::Request| async move { tower::ServiceExt::oneshot(kernel, req).await.unwrap() }))
+    }
+    let echo = echo_app(web_state.clone()).await;
     let off_state = {
         // The same server with proxy auth off.
         let mut off = cfg.clone();
         off.trusted_proxy_secret = None;
+        off.trust_proxy = false;
         let (tx, _rx) = followups::channel();
-        Arc::new(WebState::new(control.clone(), off, Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx), web::cable::Hub::new()).unwrap())
+        Arc::new(WebState::new(control.clone(), off, Tenants::new(cfg.tenants_dir(), Duration::from_secs(300), tx)).unwrap())
     };
-    let off_echo = axum::Router::new()
-        .route("/echo", axum::routing::get(|h: axum::http::HeaderMap| async move { if h.contains_key(proxy_auth::HEADER) { "leaked" } else { "stripped" } }))
-        .layer(axum::middleware::from_fn_with_state(off_state.clone(), proxy_auth::layer))
-        .with_state(off_state.clone());
-    let off_app = web::mounted(off_state, http::router(state.clone())).await.into_make_service_with_connect_info::<SocketAddr>();
+    let off_echo = echo_app(off_state.clone()).await;
+    let off_app = web::mounted(off_state, http::router(state.clone()).await).await.into_make_service_with_connect_info::<SocketAddr>();
     let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let off_addr = off_listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(off_listener, off_app).await.unwrap() });
-    let app = web::mounted(web_state, http::router(state))
+    let app = web::mounted(web_state, http::router(state).await)
         .await
         .merge(axum::Router::new().nest(&cfg.base_path, echo.clone()))
         .into_make_service_with_connect_info::<SocketAddr>();
@@ -167,6 +183,19 @@ async fn mounted_under_a_base_path_behind_a_trusted_proxy() {
     // MCP and the API move with the pages; their discovery URLs say so.
     let mcp: serde_json::Value = get("/railwatch/mcp", None).await.unwrap().json().await.unwrap();
     assert_eq!(mcp["endpoint"], format!("http://{addr}/railwatch/mcp"));
+    for (target, scheme) in [(addr, "https"), (off_addr, "http")] {
+        let discovery: serde_json::Value = http
+            .get(format!("http://{target}/railwatch/.well-known/mcp.json"))
+            .header("X-Forwarded-Proto", "https")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(discovery["endpoint"], format!("{scheme}://{target}/railwatch/mcp"));
+        assert_eq!(discovery["authentication"]["tokenUrl"], format!("{scheme}://{target}/railwatch/settings/profile"));
+    }
     assert_eq!(get("/railwatch/api/v1/accounts", None).await.unwrap().status(), 401, "the API under the mount, token required");
     assert_eq!(get("/mcp", None).await.unwrap().status(), 404, "not also at the root");
     // Paths that try to climb out of the base path, or smuggle a slash, go

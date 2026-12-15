@@ -13,10 +13,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use laravel::http::{Middleware, Next, Response};
 
 use super::WebState;
 
@@ -53,15 +52,25 @@ pub fn target(redirect_hosts: &[String], url: &str, req: &Request) -> Option<Str
     Some(format!("{}{path_and_query}", url.trim_end_matches('/')))
 }
 
-pub async fn layer(State(state): State<Arc<WebState>>, req: Request, next: Next) -> Response {
-    match target(&state.config.redirect_hosts, &state.config.url, &req) {
-        None => next.run(req).await,
-        Some(location) => match HeaderValue::from_str(&location) {
-            // 308 keeps the method, so a form posted to the old name is
-            // posted again on the new one rather than turned into a GET.
-            Ok(v) => (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, v)]).into_response(),
-            Err(_) => next.run(req).await,
-        },
+pub(super) struct RedirectHost;
+
+impl Middleware for RedirectHost {
+    async fn handle(&self, request: laravel::http::Request, next: Next) -> laravel::Result<Response> {
+        let state = request.extension::<Arc<WebState>>().expect("web state");
+        if state.config.redirect_hosts.is_empty() {
+            return Ok(next.run(request).await);
+        }
+        // Laravel's uri() includes the mount. The HTTP request also has
+        // the stripped path needed to recognize machine endpoints.
+        let request = request.into_http();
+        let state = request.extensions().get::<Arc<WebState>>().expect("web state");
+        if let Some(location) = target(&state.config.redirect_hosts, &state.config.url, &request)
+            && let Ok(value) = HeaderValue::from_str(&location)
+        {
+            // 308 preserves the original method on form submissions.
+            return Ok(Response::new((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, value)])));
+        }
+        Ok(next.run(laravel::http::Request::from_http(request)).await)
     }
 }
 

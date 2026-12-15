@@ -169,16 +169,21 @@ and every crossing is logged (docs/SELF-HOST.md, "Disk budget").
 
 Off unless `RAILWATCH_BACKUP_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID` and
 `_SECRET_ACCESS_KEY` are all set (`_REGION` default us-east-1, `_PREFIX`,
-`RAILWATCH_BACKUP_INTERVAL_SECONDS` default 300). Path-style SigV4 (checked
-against AWS's published example). Each pass: control DB, every meta file and
-every single-file tenant via the SQLite online backup API into a temp file,
-zstd -3, PUT, each only if it changed since its last upload (`PRAGMA
-data_version`), and a meta file at most hourly (`META_INTERVAL`); every closed day file (2+ days old) once, skipped if listed
-(a core day re-uploads as `<day>.ex` after its exemplar copy). `railwatch
-backup` runs one pass; `railwatch restore` downloads into an empty data dir,
-control DB last.
+`RAILWATCH_BACKUP_INTERVAL_SECONDS` default 300). Laravel's S3-compatible disk signs path-style requests
+using SigV4. Each pass snapshots changed control, meta and single-file
+tenant databases with the SQLite online backup API. Meta snapshots run at
+most hourly. Each closed day file (2+ days old) uploads once, unless it
+already appears in the listing. A core day re-uploads as `<day>.ex` after
+its exemplar copy.
 
-**MinIO proof** (`bench/storage/minio_restore.sh`, pgsty/minio = MinIO
+The uploader streams zstd level 3 output in 8 MiB parts and uses a single
+PUT for smaller objects. The restore path decompresses the response stream
+directly into a temporary file. Object names and compression stay compatible
+with older backups. `railwatch backup` runs one pass. `railwatch restore`
+requires an empty data directory and restores the control database last.
+See [Self-hosting](SELF-HOST.md) for prefix and bucket requirements.
+
+**Earlier MinIO proof** (`bench/storage/minio_restore.sh`, pgsty/minio = MinIO
 RELEASE.2026-08-04; docker.io/minio and quay.io refused anonymous pulls):
 a live env ingested over HTTP plus the split props tenant (5 closed days).
 Pass 1: 3 snapshots + 8 day files, 25.7 MB -> 3.5 MB (7.3x). Pass 2: 0 day

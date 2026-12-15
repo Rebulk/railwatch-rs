@@ -120,22 +120,28 @@ struct Pending {
 /// Runs until the channel closes (every sender dropped), then flushes once
 /// more, so a graceful shutdown loses no usage.
 pub async fn run(control: Arc<Control>, rx: mpsc::UnboundedReceiver<Followup>) {
-    run_with(control, rx, None, None).await
+    run_with(control, rx, false, None).await
 }
 
 /// `run`, also broadcasting each committed batch to the environment's live
 /// subscribers (Ingest::Batch#broadcast_live, throttled in the hub) and
 /// handing it to the background work (rollups, grouping, watchdog).
-pub async fn run_with(control: Arc<Control>, mut rx: mpsc::UnboundedReceiver<Followup>, cable: Option<crate::web::cable::Hub>, bg: Option<Background>) {
+pub async fn run_with(control: Arc<Control>, mut rx: mpsc::UnboundedReceiver<Followup>, broadcast: bool, bg: Option<Background>) {
     let mut pending = Pending::default();
+    let mut hub = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
                 Some(f) => {
-                    if let Some(hub) = &cable {
-                        hub.ingested(f.env_id, &f.counts);
+                    if broadcast && hub.is_none() {
+                        hub = Some(control.application().resolve::<crate::web::cable::Hub>().await);
+                    }
+                    if let Some(hub) = &hub
+                        && let Err(error) = hub.ingested(control.application(), f.env_id, &f.counts).await
+                    {
+                        tracing::error!(environment = f.env_id, %error, "live update failed");
                     }
                     handle(&mut pending, f, bg.as_ref())
                 }

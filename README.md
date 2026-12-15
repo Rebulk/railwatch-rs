@@ -158,15 +158,24 @@ Env: `RAILWATCH_RATE_LIMIT_IP` (2400/min), `RAILWATCH_RATE_LIMIT_ENV` (600/min),
 
 ## The web app
 
-Laravel Rust 0.2 routes the dashboard and renders React pages through
-Inertia 3. The Laravel web group uses the first-party Inertia adapter's
-session hook to keep Railwatch's encrypted cookies, CSRF checks and
-one-time messages. The server embeds the Vite build. It needs no separate
-Node process or Laravel environment file.
+One Laravel Rust 0.2 application routes the Inertia 3 dashboard, REST API,
+MCP, ingestion, health checks, live connections, status pages and embedded
+assets. Axum and Hyper handle the sockets and mount point. Register routes
+in `crates/server/src/web` or, for ingestion, `crates/server/src/http.rs`.
+The web group uses the Inertia session hook for Railwatch's existing
+cookies, CSRF checks and one-time messages.
 
-Register dashboard routes with the Laravel router in `crates/server/src/web`.
-The surrounding Axum service handles ingestion, health checks, the API,
-MCP, live connections, public status pages and embedded assets.
+Laravel guards, validation, models and pooled SQLite connections serve
+the control database. Single-statement model writes use a dedicated
+connection. Multi-step domain changes keep their existing immediate
+transactions. Laravel ticks
+dispatch jobs in the server process. Laravel Mail, notifications and
+broadcasts feed the configured SMTP server, alert integrations and
+Action Cable clients. Laravel storage handles source maps and S3 backups.
+The telemetry engine still owns tenant files, rollups and receipts.
+
+The binary embeds the Vite build. It runs without a Node process, Redis,
+a separate queue worker or a Laravel environment file.
 
 ```sh
 export RAILWATCH_DATA_DIR=./data RAILWATCH_URL=https://railwatch.example.com

@@ -527,6 +527,15 @@ At install: `--backup-s3-endpoint https://s3.us-east-1.amazonaws.com
 them to an existing install. Works with AWS S3, Cloudflare R2, Backblaze
 B2, Wasabi, MinIO (path-style SigV4).
 
+Keep the prefix empty or use a relative path like `monitor/production/`.
+An absolute path, repeated slash, `.` or `..` segment stops the backup
+or restore so path normalization cannot silently select different keys.
+If an existing prefix has that form, copy the objects to a supported prefix
+and verify a restore before retiring the old copies. The bucket must allow
+multipart uploads and aborting an incomplete upload for compressed objects
+of 8 MiB or more. Configure automatic cleanup of abandoned uploads in case
+the server loses power during a transfer.
+
 Every 5 minutes the control DB is snapshotted (SQLite online backup, zstd)
 and uploaded if it changed; each environment's meta file (rollups,
 receipts, people) at most hourly, when it changed; each day file is

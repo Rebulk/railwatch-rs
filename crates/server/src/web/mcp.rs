@@ -21,12 +21,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use laravel::auth::{Authenticatable, RequestGuard};
+use laravel::routing::Router;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value, json};
 
@@ -133,8 +133,10 @@ fn gem_docs() -> &'static Vec<(String, &'static str)> {
 // ---------------------------------------------------------------------------
 // HTTP
 
-pub fn routes() -> Router<Arc<WebState>> {
-    Router::new().route("/mcp", get(show).post(create)).route("/.well-known/mcp.json", get(show))
+pub fn routes(route: &mut Router) {
+    route.get("/mcp", show);
+    route.post("/mcp", create);
+    route.get("/.well-known/mcp.json", show);
 }
 
 fn json_body(status: StatusCode, v: &Value) -> Response {
@@ -143,18 +145,33 @@ fn json_body(status: StatusCode, v: &Value) -> Response {
 }
 
 /// GET /mcp, GET /.well-known/mcp.json: no token needed.
-async fn show(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
-    let base = base_url(&state, &headers);
+async fn show(axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request) -> Response {
+    let base = base_url(&state, &req);
     json_body(StatusCode::OK, &discovery(&base))
+}
+
+#[derive(Clone, Copy)]
+struct ForwardedScheme(&'static str);
+
+/// Laravel removes forwarding headers before routing. Preserve only the
+/// scheme used by MCP discovery and tool links when trust_proxy is enabled.
+pub(super) fn capture_scheme(req: &mut Request) {
+    let scheme = match req.headers().get("x-forwarded-proto").map(|h| h.as_bytes()) {
+        Some(b"https") => "https",
+        Some(b"http") => "http",
+        _ => return,
+    };
+    req.extensions_mut().insert(ForwardedScheme(scheme));
 }
 
 /// The request's own scheme and host, as `mcp_url`/`settings_profile_url`
 /// would build them: the configured url's scheme with the Host header. Behind
 /// a trusted proxy, X-Forwarded-Proto names the scheme: the railwatch-server
 /// gem runs the server on plain http and serves its app over https.
-fn base_url(state: &WebState, headers: &HeaderMap) -> String {
+fn base_url(state: &WebState, req: &Request) -> String {
     let configured = state.config.url.trim_end_matches('/');
-    let forwarded = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).filter(|p| state.config.trust_proxy && matches!(*p, "http" | "https"));
+    let headers = req.headers();
+    let forwarded = req.extensions().get::<ForwardedScheme>().map(|scheme| scheme.0);
     let scheme = forwarded.unwrap_or_else(|| configured.split_once("://").map_or("http", |(s, _)| s));
     let base_path = &state.config.base_path;
     match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
@@ -189,7 +206,7 @@ pub struct Env<'a> {
 }
 
 /// POST /mcp.
-async fn create(State(state): State<Arc<WebState>>, req: Request) -> Response {
+async fn create(axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request) -> Response {
     // rate_limit to: 300, within: 1.minute, before the token lookup. Only
     // requests that do not authenticate count toward the address's limit;
     // an authenticated one counts toward its credential's (GA review
@@ -205,8 +222,8 @@ async fn create(State(state): State<Arc<WebState>>, req: Request) -> Response {
             "error": {"code": -32029, "message": "Rate limit exceeded", "data": {"retry_after": PREAUTH_IP_WINDOW_SECS}}}),
         );
     }
+    let base = base_url(&state, &req);
     let (parts, body) = req.into_parts();
-    let auth = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let proxied = match Token::proxied_claims(&parts) {
         Ok(p) => p,
         Err(refused) => {
@@ -214,16 +231,18 @@ async fn create(State(state): State<Arc<WebState>>, req: Request) -> Response {
             return json_body(StatusCode::FORBIDDEN, &refused);
         }
     };
-    let base = base_url(&state, &parts.headers);
     let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
         // Not authenticated yet: it counts toward the address.
         state.mcp_preauth_limit.exceeded(&ip);
         return json_body(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "body too large"}));
     };
+    let now = crate::time::now_micros();
+    let request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
+    let token = TokenGuard { now, proxied }.user(&request).await;
     let s = state.clone();
     let (status, v) = tokio::task::spawn_blocking(move || {
         let env = Env { control: &s.control, tenants: &s.tenants, readers: &s.readers, cursor_key: &s.cursor_key };
-        call_as(&env, &base, crate::time::now_micros(), auth.as_deref(), proxied.as_ref(), &bytes)
+        dispatch_as(&env, &base, now, token, &bytes)
     })
     .await
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": format!("mcp task failed: {e}")})));
@@ -270,6 +289,7 @@ pub fn preauth_limit() -> FixedWindow<std::net::IpAddr> {
 
 /// The authenticated token: its user and its restrictions. Shared with the
 /// JSON API (web/api.rs): ApiTokenAuthenticated is one concern in Rails.
+#[derive(Clone)]
 pub struct Token {
     pub id: i64,
     pub user_id: i64,
@@ -283,6 +303,73 @@ pub struct Token {
     /// (`api_tokens.role_ceiling`): the role it may act with at most
     /// (`is_admin_of`).
     proxy_role: Option<String>,
+}
+
+impl Authenticatable for Token {
+    type Id = i64;
+    fn auth_id(&self) -> i64 {
+        self.user_id
+    }
+    fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> {
+        None
+    }
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// The Rails token stores JSON scopes and UTC times as text.
+#[laravel::model::model(table = "api_tokens")]
+struct ApiToken {
+    id: i64,
+    user_id: i64,
+    scopes: String,
+    account_id: Option<i64>,
+    application_id: Option<i64>,
+    name: String,
+    expires_at: Option<String>,
+    last_used_at: Option<String>,
+    role_ceiling: Option<String>,
+}
+
+/// Shared guard for REST and MCP. Proxied requests have already passed
+/// the origin check. An Authorization header always takes precedence.
+pub(super) struct TokenGuard {
+    pub now: i64,
+    pub proxied: Option<super::proxy_auth::Claims>,
+}
+
+impl RequestGuard for TokenGuard {
+    type User = Token;
+    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<Token>> {
+        if !request.headers().contains_key(header::AUTHORIZATION)
+            && let Some(claims) = self.proxied.clone()
+        {
+            let state = request.extension::<Arc<WebState>>().expect("web state");
+            return Ok(state.db(move |control| Token::from_proxied(control, &claims)).await?);
+        }
+        let Some(raw) = bearer_token(request.header(header::AUTHORIZATION)).filter(|raw| raw.len() <= 256) else { return Ok(None) };
+        let digest = crate::control::digest(raw);
+        let now = qt(self.now);
+        let record = laravel::db::query!(
+            "SELECT id, user_id, scopes, account_id, application_id, last_used_at, name, expires_at, role_ceiling
+             FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > {now})
+             AND token_digest = {digest} LIMIT 1"
+        )
+        .select_one_as::<ApiToken>()
+        .await?;
+        Ok(record.map(|row| Token {
+            id: row.id,
+            user_id: row.user_id,
+            scopes: serde_json::from_str(&row.scopes).unwrap_or_default(),
+            account_id: row.account_id,
+            application_id: row.application_id,
+            last_used_at: row.last_used_at.as_deref().and_then(crate::time::parse_db_time),
+            name: row.name,
+            expires_at: row.expires_at,
+            proxy_role: row.role_ceiling,
+        }))
+    }
 }
 
 impl Token {
@@ -313,7 +400,7 @@ impl Token {
         }
     }
 
-    /// The request's verified trusted-proxy claims (proxy_auth::layer put
+    /// The request's verified trusted-proxy claims (proxy_auth::VerifyProxy put
     /// them there and removed the header), for /mcp and /api/v1. A proxied
     /// request the browser marks cross-origin is refused (the JSON body is
     /// Err): the proxy signs whatever passes the host app's gate, and with
@@ -458,7 +545,11 @@ pub fn call_at(env: &Env, base: &str, now: i64, authorization: Option<&str>, bod
 /// `call_at`, for a request that may carry the trusted proxy's verified
 /// claims instead of a token (Token::from_request).
 pub fn call_as(env: &Env, base: &str, now: i64, authorization: Option<&str>, proxied: Option<&super::proxy_auth::Claims>, body: &Bytes) -> (StatusCode, Value) {
-    let token = match Token::from_request(env.control, authorization, proxied, now) {
+    dispatch_as(env, base, now, Token::from_request(env.control, authorization, proxied, now).map_err(Into::into), body)
+}
+
+fn dispatch_as(env: &Env, base: &str, now: i64, token: laravel::Result<Option<Token>>, body: &Bytes) -> (StatusCode, Value) {
+    let token = match token {
         Ok(t) => t,
         Err(e) => {
             tracing::error!(error = %e, "mcp token lookup failed");

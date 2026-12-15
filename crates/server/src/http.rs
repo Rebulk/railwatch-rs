@@ -14,13 +14,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Router};
+use laravel::auth::{Authenticatable, RequestGuard};
+use laravel::http::middleware::{LimitBody, Timeout};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tower::ServiceExt;
 
 use crate::control::{Control, Environment};
 use crate::ingest::batch::{self, Meta};
@@ -59,8 +62,37 @@ pub struct AppState {
     pub disk: Arc<crate::storage::budget::State>,
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
-    Router::new().fallback(dispatch).with_state(state)
+/// Expose just the ingestion and health routes at the root, even when
+/// the web/API group is mounted elsewhere. Keep the query (Sentry DSN)
+/// when canonicalizing a Rails format suffix or trailing slash.
+pub async fn router(state: Arc<AppState>) -> Router {
+    let app = state.control.application();
+    app.boot().await.expect("boot Railwatch ingestion");
+    let kernel = app.clone().into_router();
+    Router::new().fallback(move |mut req: Request| {
+        let kernel = kernel.clone();
+        let ip = client_ip(&state, &req);
+        req.extensions_mut().insert(ClientAddress(ip));
+        req.extensions_mut().insert(state.clone());
+        async move {
+            let path = req.uri().path();
+            if path != "/up" && !ingest_path(path) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let canonical = canonical_path(path);
+            if canonical != path {
+                let mut uri = req.uri().clone().into_parts();
+                let mut target = canonical.to_owned();
+                if let Some(query) = req.uri().query() {
+                    target.push('?');
+                    target.push_str(query);
+                }
+                uri.path_and_query = Some(target.parse().expect("valid request target"));
+                *req.uri_mut() = axum::http::Uri::from_parts(uri).expect("valid URI");
+            }
+            kernel.oneshot(req).await.unwrap_or_else(|never| match never {})
+        }
+    })
 }
 
 /// Rails renders `render json:` with Active Support's escaping encoder.
@@ -134,28 +166,42 @@ enum Action {
     SentryEnvelope,
 }
 
-/// Rails' routes: `post "/"`, `get "ping"`, `post "deploys"`, `post "kamal"`,
-/// each also matching a trailing slash and a `.format` suffix, plus Sentry
-/// envelope ingest at `POST /api/{project_id}/envelope[/]`.
-fn route(method: &Method, path: &str) -> Option<Action> {
-    if is_sentry_envelope_path(path) {
-        return (*method == Method::POST).then_some(Action::SentryEnvelope);
-    }
-    let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
-    let (base, _format) = match path.rsplit_once('.') {
-        Some((b, f)) if !f.contains('/') && !f.is_empty() => (b, Some(f)),
-        _ => (path, None),
+// The gem accepts .format and one trailing slash. Sourcemaps only
+// accept a trailing slash. Unknown paths still pass through the IP limit.
+fn canonical_path(path: &str) -> &str {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let base = match path.rsplit_once('.') {
+        Some((b, f)) if !f.contains('/') && !f.is_empty() && b != "/ingest/sourcemaps" => b,
+        _ => path,
     };
-    match (method, base) {
-        (&Method::POST, "/ingest") => Some(Action::Records),
-        (&Method::GET, "/ingest/ping") => Some(Action::Ping),
-        (&Method::POST, "/ingest/deploys") => Some(Action::Deploys),
-        (&Method::POST, "/ingest/kamal") => Some(Action::Kamal),
-        // Not in railwatch-cloud (the gem's railwatch:sourcemaps task calls
-        // it; the cloud answers 404). Exact path only.
-        (&Method::POST, "/ingest/sourcemaps") if path == "/ingest/sourcemaps" => Some(Action::Sourcemaps),
-        _ => None,
-    }
+    if base.starts_with("/ingest.") || base == "/ingest/" { "/ingest/unknown" } else { base }
+}
+
+const ENDPOINTS: &[(&str, Method, Action)] = &[
+    ("/ingest", Method::POST, Action::Records),
+    ("/ingest/ping", Method::GET, Action::Ping),
+    ("/ingest/deploys", Method::POST, Action::Deploys),
+    ("/ingest/kamal", Method::POST, Action::Kamal),
+    ("/ingest/sourcemaps", Method::POST, Action::Sourcemaps),
+    ("/api/{project_id}/envelope", Method::POST, Action::SentryEnvelope),
+];
+
+pub(crate) fn routes(route: &mut laravel::routing::Router) {
+    // read_bounded enforces both wire and decompressed sizes. The gem
+    // needs the committed receipt even if a slow write takes over 30s.
+    route.middleware((LimitBody::none(), Timeout::none())).group(|route| {
+        route.any("/up", health);
+        for &(path, ref method, action) in ENDPOINTS {
+            // An unsupported method is a counted 404, including HEAD on ping.
+            route.any(path, move |Extension(state): Extension<Arc<AppState>>, req: Request| async move {
+                let selected = (req.method() == method).then_some(action);
+                let sentry = action == Action::SentryEnvelope;
+                let response = dispatch(state, req, selected, sentry).await;
+                if sentry { with_sentry_cors(response) } else { response }
+            });
+        }
+        route.any("/ingest/{*rest}", |Extension(state): Extension<Arc<AppState>>, req: Request| dispatch(state, req, None, false));
+    });
 }
 
 fn with_sentry_cors(mut r: Response) -> Response {
@@ -222,15 +268,34 @@ fn sentry_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
     sentry_header_token(headers).or_else(|| bearer_token(headers)).or_else(|| sentry_query_token(query))
 }
 
-async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let is_sentry = is_sentry_envelope_path(req.uri().path());
-    let resp = dispatch_inner(state, req, is_sentry).await;
-    if is_sentry { with_sentry_cors(resp) } else { resp }
+impl Authenticatable for Environment {
+    type Id = i64;
+    fn auth_id(&self) -> i64 {
+        self.id
+    }
+    fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> {
+        None
+    }
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
 }
 
-async fn dispatch_inner(state: Arc<AppState>, req: Request, is_sentry: bool) -> Response {
-    let path = req.uri().path().to_string();
-    if path == "/up" && matches!(*req.method(), Method::GET | Method::HEAD) {
+struct IngestGuard(Action);
+
+impl RequestGuard for IngestGuard {
+    type User = Environment;
+    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<Environment>> {
+        let sentry = self.0 == Action::SentryEnvelope;
+        let token = if sentry { sentry_token(request.headers(), request.uri().query()) } else { bearer_token(request.headers()) };
+        let Some(token) = token.filter(|value| !value.is_empty()) else { return Ok(None) };
+        let state = request.extension::<Arc<AppState>>().expect("ingest state");
+        state.control.ingest_identity(&token, sentry).await
+    }
+}
+
+async fn health(Extension(state): Extension<Arc<AppState>>, req: Request) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
         // Healthy only if the control database answers (one small read),
         // so a wedged process fails its health check and gets restarted.
         let control = state.control.clone();
@@ -244,10 +309,10 @@ async fn dispatch_inner(state: Arc<AppState>, req: Request, is_sentry: bool) -> 
         )
             .into_response();
     }
-    if !ingest_path(&path) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    StatusCode::NOT_FOUND.into_response()
+}
 
+async fn dispatch(state: Arc<AppState>, req: Request, action: Option<Action>, is_sentry: bool) -> Response {
     // IngestRequestBodyLimit: a declared length over the cap is refused
     // before anything else.
     let declared: Option<u64> = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
@@ -269,41 +334,21 @@ async fn dispatch_inner(state: Arc<AppState>, req: Request, is_sentry: bool) -> 
         return sentry_preflight();
     }
 
-    let Some(action) = route(req.method(), &path) else {
+    let Some(action) = action else {
         state.ip_limit.exceeded(&ip);
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let (parts, body) = req.into_parts();
-    let headers = parts.headers;
-
-    // authenticate_environment!
-    // Sentry envelopes authenticate exclusively against the dedicated
-    // envelope-only DSN key (`sentry_token_digest`), never the native
-    // write-all ingest token (`token_digest`) that also authorizes deploys
-    // and source maps.
-    let env = match action {
-        Action::SentryEnvelope => match sentry_token(&headers, parts.uri.query()) {
-            None => None,
-            Some(t) => {
-                let control = state.control.clone();
-                match tokio::task::spawn_blocking(move || control.authenticate_sentry(&t)).await {
-                    Ok(Ok(env)) => env,
-                    _ => return internal_error(),
-                }
-            }
-        },
-        _ => match bearer_token(&headers) {
-            None => None,
-            Some(t) => {
-                let control = state.control.clone();
-                match tokio::task::spawn_blocking(move || control.authenticate(&t)).await {
-                    Ok(Ok(env)) => env,
-                    _ => return internal_error(),
-                }
-            }
-        },
+    let request = laravel::http::Request::from_http(req);
+    let env = match IngestGuard(action).user(&request).await {
+        Ok(env) => env,
+        Err(error) => {
+            tracing::error!(%error, "ingest environment lookup failed");
+            return internal_error();
+        }
     };
+    let (parts, body) = request.into_http().into_parts();
+    let headers = parts.headers;
     let Some(env) = env else {
         state.ip_limit.exceeded(&ip);
         return StatusCode::UNAUTHORIZED.into_response();
@@ -336,6 +381,11 @@ async fn dispatch_inner(state: Arc<AppState>, req: Request, is_sentry: bool) -> 
     }
 }
 
+// Resolve the address at the socket boundary. Laravel sanitizes forwarded
+// headers before middleware, while Railwatch has its own trusted-hop policy.
+#[derive(Clone, Copy)]
+pub(crate) struct ClientAddress(pub IpAddr);
+
 fn client_ip(state: &AppState, req: &Request) -> IpAddr {
     client_address(req, state.trust_proxy, &state.trusted_proxies)
 }
@@ -355,9 +405,15 @@ fn client_ip(state: &AppState, req: &Request) -> IpAddr {
 /// are skipped, and the next one is the client. Never inferred from "is
 /// private".
 pub fn client_address(req: &Request, trust_proxy: bool, trusted_proxies: &[IpNet]) -> IpAddr {
+    if let Some(ClientAddress(ip)) = req.extensions().get::<ClientAddress>() {
+        return *ip;
+    }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    if !trust_proxy || !req.headers().contains_key("x-forwarded-for") {
+        return canonical(peer);
+    }
     let xff = req.headers().get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
-    forwarded_client(peer, trust_proxy.then_some(xff.as_str()), trusted_proxies)
+    forwarded_client(peer, Some(xff.as_str()), trusted_proxies)
 }
 
 fn forwarded_client(peer: IpAddr, xff: Option<&str>, trusted_proxies: &[IpNet]) -> IpAddr {
@@ -531,11 +587,13 @@ async fn write(state: &Arc<AppState>, env: &Environment, prepared: batch::Prepar
     // control row is read here, right before the hand-off.
     let gc_floor = match prepared.receipt {
         Some(_) => {
-            let control = state.control.clone();
+            // Re-read the watermark alone. Repeating authentication's
+            // account-wide monthly usage sum here delayed large tenants.
             let id = env.id;
-            match tokio::task::spawn_blocking(move || control.find(id)).await {
-                Ok(Ok(Some(e))) => e.ingest_followup_gc_before,
-                _ => return Err(WriteError::Internal("environment vanished".into())),
+            match laravel::db::query!("SELECT ingest_followup_gc_before FROM environments WHERE id = {id}").scalar::<String>().await {
+                Ok(Some(floor)) => crate::time::parse_db_time(&floor).unwrap_or(0),
+                Ok(None) => return Err(WriteError::Internal("environment vanished".into())),
+                Err(e) => return Err(WriteError::Internal(e.to_string())),
             }
         }
         None => 0,
@@ -1032,29 +1090,14 @@ async fn sourcemaps(state: &Arc<AppState>, env: Environment, headers: &HeaderMap
     if crate::storage::sourcemaps::rate_limit().exceeded(&env.id) {
         return rate_limited();
     }
-    let (dir, slug, name) = (state.sourcemaps_dir.clone(), env.slug.clone(), filename.clone());
+    use crate::storage::sourcemaps::{MAX_DEPLOYS, MAX_ENV_BYTES, MAX_ENV_ENTRIES, Refused, store};
     let bytes = raw.len();
-    let written = tokio::task::spawn_blocking(move || {
-        use crate::storage::sourcemaps::{MAX_DEPLOYS, MAX_ENV_BYTES, MAX_ENV_ENTRIES, store};
-        store(&dir, &slug, &deploy, &name, &raw, MAX_ENV_BYTES, MAX_DEPLOYS, MAX_ENV_ENTRIES)
-    })
-    .await;
-    match written {
-        Ok(Ok(Err(crate::storage::sourcemaps::Refused::TooMuch))) => {
-            return json(StatusCode::INSUFFICIENT_STORAGE, rhash! {"error" => "source maps for this deploy exceed the environment's limit"});
-        }
-        Ok(Ok(Err(crate::storage::sourcemaps::Refused::Deleted))) => {
-            return json(StatusCode::GONE, rhash! {"error" => "this environment was deleted"});
-        }
-        Ok(Ok(Err(crate::storage::sourcemaps::Refused::NameTooLong))) => {
-            return json(StatusCode::UNPROCESSABLE_ENTITY, rhash! {"error" => "invalid deploy or filename"});
-        }
-        _ => {}
-    }
-    let written = written.map(|r| r.map(|_| ()));
-    match written {
+    match store(&state.sourcemaps_dir, &env.slug, &deploy, &filename, raw, MAX_ENV_BYTES, MAX_DEPLOYS, MAX_ENV_ENTRIES).await {
         Ok(Ok(())) => json(StatusCode::CREATED, rhash! {"ok" => true, "filename" => filename, "bytes" => bytes}),
-        _ => internal_error(),
+        Ok(Err(Refused::TooMuch)) => json(StatusCode::INSUFFICIENT_STORAGE, rhash! {"error" => "source maps for this deploy exceed the environment's limit"}),
+        Ok(Err(Refused::Deleted)) => json(StatusCode::GONE, rhash! {"error" => "this environment was deleted"}),
+        Ok(Err(Refused::NameTooLong)) => json(StatusCode::UNPROCESSABLE_ENTITY, rhash! {"error" => "invalid deploy or filename"}),
+        Err(_) => internal_error(),
     }
 }
 
@@ -1183,6 +1226,13 @@ mod tests {
 
     #[test]
     fn routes_like_rails() {
+        fn route(method: &Method, path: &str) -> Option<Action> {
+            let path = if is_sentry_envelope_path(path) { "/api/{project_id}/envelope" } else { canonical_path(path) };
+            ENDPOINTS.iter().find(|(p, m, _)| *p == path && m == method).map(|(_, _, a)| *a)
+        }
+        assert!(route(&Method::POST, "/ingest/sourcemaps.json").is_none());
+        assert!(route(&Method::POST, "/ingest//").is_none());
+        assert!(route(&Method::POST, "/ingest.json/invalid").is_none());
         assert!(route(&Method::POST, "/ingest") == Some(Action::Records));
         assert!(route(&Method::POST, "/ingest/") == Some(Action::Records));
         assert!(route(&Method::POST, "/ingest.json") == Some(Action::Records));

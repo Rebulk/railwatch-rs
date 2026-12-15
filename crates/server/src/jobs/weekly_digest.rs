@@ -1,7 +1,7 @@
 //! WeeklyDigestJob: the Monday-morning summary of the past week, one email
 //! per account member who has `weekly_digest` on (Settings > Profile).
 //! recurring.yml runs it "every monday at 8am" in UTC (the app sets no
-//! time zone); `run_forever` does the same with `schedule::next_after`.
+//! time zone); the Laravel tick uses the same UTC schedule.
 //! Like Solid Queue, a run missed while the server was down is not caught
 //! up.
 //!
@@ -16,7 +16,6 @@
 //! sent. `railwatch digest send --dry-run` prints what a run would send.
 
 use std::path::Path;
-use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -253,7 +252,7 @@ pub async fn run_once(control: std::sync::Arc<Control>, tenants_dir: std::path::
         report.withheld = Some("alert_delivery = off");
         return report;
     }
-    let mailer = match alerting.smtp.as_ref().map(crate::web::mailer::Mailer::new) {
+    let mailer = match alerting.smtp.as_ref().map(|_| crate::web::mailer::Mailer::for_app(control.application())) {
         None => {
             tracing::warn!(digests = mails.len(), "weekly digest: SMTP is not configured, not sent");
             report.withheld = Some("SMTP is not configured");
@@ -267,7 +266,7 @@ pub async fn run_once(control: std::sync::Arc<Control>, tenants_dir: std::path::
         Some(Ok(m)) => m,
     };
     for m in &mails {
-        match mailer.send_alternative(&m.to, &m.subject, &m.text, &m.html).await {
+        match mailer.send(m).await {
             Ok(()) => report.sent += 1,
             Err(e) => {
                 report.failed += 1;
@@ -277,25 +276,6 @@ pub async fn run_once(control: std::sync::Arc<Control>, tenants_dir: std::path::
     }
     tracing::info!(sent = report.sent, failed = report.failed, "weekly digest sent");
     report
-}
-
-/// Runs `run_once` at every SCHEDULE time until `shutdown` changes. Wakes
-/// at least hourly, so a wall-clock jump cannot push a run a week late.
-pub async fn run_forever(control: std::sync::Arc<Control>, tenants_dir: std::path::PathBuf, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    let now_s = || crate::time::now_micros() / 1_000_000;
-    let Some(mut next) = super::schedule::next_after(SCHEDULE, now_s()) else { return };
-    loop {
-        let now = now_s();
-        if now >= next {
-            run_once(control.clone(), tenants_dir.clone(), crate::time::now_micros()).await;
-            next = super::schedule::next_after(SCHEDULE, now_s()).unwrap_or(next + 7 * 86_400);
-            continue;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs((next - now).clamp(1, 3600) as u64)) => {}
-            _ = shutdown.changed() => return,
-        }
-    }
 }
 
 /// `railwatch digest send --dry-run`: what a run now would send, as text.

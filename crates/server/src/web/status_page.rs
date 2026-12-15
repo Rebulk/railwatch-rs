@@ -16,10 +16,10 @@
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use laravel::routing::Router;
 use serde_json::Value;
 
 use super::WebState;
@@ -28,11 +28,11 @@ use crate::uptime;
 
 pub const MAX_AGE_SECS: u32 = 30;
 
-pub fn routes() -> Router<Arc<WebState>> {
-    Router::new().route("/status/{slug}", axum::routing::get(show))
+pub fn routes(route: &mut Router) {
+    route.get("/status/{slug}", show);
 }
 
-async fn show(State(state): State<Arc<WebState>>, Path(slug): Path<String>) -> Response {
+async fn show(axum::Extension(state): axum::Extension<Arc<WebState>>, Path(slug): Path<String>) -> Response {
     let (slug, json) = match slug.strip_suffix(".json") {
         Some(s) => (s.to_string(), true),
         None => (slug, false),

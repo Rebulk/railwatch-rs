@@ -19,11 +19,12 @@
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use laravel::auth::RequestGuard;
+use laravel::routing::Router;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value, json};
 
@@ -48,15 +49,17 @@ pub fn rate_limit() -> FixedWindow<(&'static str, i64)> {
     FixedWindow::new(RATE_LIMIT)
 }
 
-/// Every /api/v1 path: the handler routes them itself (Rails' routes plus
-/// the `.format` suffix and the trailing slash Rails accepts). Narrowing to
-/// `/api/v1/{*rest}` leaves `/api/{project_id}/envelope/` to fall through to
-/// the ingest router (`http.rs`).
-pub fn routes() -> Router<Arc<WebState>> {
-    Router::new().route("/api/v1/{*rest}", axum::routing::any(handle))
+/// Laravel selects the endpoint for canonical URLs. Keep an alias handler
+/// for Rails format suffixes, repeated slashes and percent-encoded literals.
+/// Wrong methods need the same 404 page as an unknown URL.
+pub fn routes(router: &mut Router) {
+    for endpoint in ENDPOINTS {
+        router.any(endpoint.path, move |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| handle(state, req, Some(endpoint)));
+    }
+    router.any("/api/v1/{*rest}", |axum::Extension(state): axum::Extension<Arc<WebState>>, req: Request| handle(state, req, None));
 }
 
-async fn handle(State(state): State<Arc<WebState>>, req: Request) -> Response {
+async fn handle(state: Arc<WebState>, req: Request, endpoint: Option<&Endpoint>) -> Response {
     let (parts, body) = req.into_parts();
     let proxied = match Token::proxied_claims(&parts) {
         Ok(p) => p,
@@ -65,17 +68,24 @@ async fn handle(State(state): State<Arc<WebState>>, req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
         return (StatusCode::PAYLOAD_TOO_LARGE, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], r#"{"error":"body too large"}"#).into_response();
     };
-    let s = state.clone();
+    let Some(routed) = route(&parts.method, parts.uri.path(), endpoint) else {
+        return error_page(StatusCode::NOT_FOUND, &parts.headers, route_format(parts.uri.path()), false).into_response();
+    };
+    let now = crate::time::now_micros();
+    let request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
+    let token = super::mcp::TokenGuard { now, proxied }.user(&request).await;
+    let (parts, _) = request.into_http().into_parts();
     let req = ApiRequest {
-        method: parts.method.clone(),
+        method: parts.method,
         path: parts.uri.path().to_string(),
         query: parts.uri.query().map(str::to_string),
-        headers: parts.headers.clone(),
+        headers: parts.headers,
         body: bytes,
     };
+    let s = state;
     tokio::task::spawn_blocking(move || {
         let env = Env { control: &s.control, tenants: &s.tenants, readers: &s.readers, cursor_key: &s.cursor_key };
-        call_as(&env, &s.api_rate_limit, crate::time::now_micros(), &req, proxied.as_ref())
+        dispatch_as(&env, &s.api_rate_limit, now, &req, routed, token)
     })
     .await
     .unwrap_or_else(|e| {
@@ -201,80 +211,98 @@ impl Action {
     }
 }
 
-/// The route for `method path`, with its path parameters. Rails' segments
-/// stop at "/" and "." (the optional `(.:format)`, itself without a dot),
-/// repeated slashes and a trailing slash are ignored (Journey's
-/// normalize_path); HEAD routes as GET.
-/// (action, path parameters, `.format`)
+struct Endpoint {
+    path: &'static str,
+    actions: &'static [(Method, Action)],
+}
+
+const ENDPOINTS: &[Endpoint] = &[
+    Endpoint { path: "/api/v1/me", actions: &[(Method::GET, Action::Me)] },
+    Endpoint { path: "/api/v1/accounts", actions: &[(Method::GET, Action::Accounts)] },
+    Endpoint { path: "/api/v1/applications", actions: &[(Method::GET, Action::Applications)] },
+    Endpoint { path: "/api/v1/applications/{id}", actions: &[(Method::GET, Action::Application)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{id}", actions: &[(Method::GET, Action::Environment)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/summary", actions: &[(Method::GET, Action::Summary)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/requests", actions: &[(Method::GET, Action::Requests)] },
+    Endpoint {
+        path: "/api/v1/applications/{application_id}/environments/{environment_id}/requests/{group_hash}",
+        actions: &[(Method::GET, Action::RequestGroup)],
+    },
+    Endpoint {
+        path: "/api/v1/applications/{application_id}/environments/{environment_id}/executions/{execution_id}",
+        actions: &[(Method::GET, Action::Execution)],
+    },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/jobs", actions: &[(Method::GET, Action::Jobs)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/queries", actions: &[(Method::GET, Action::Queries)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/exceptions", actions: &[(Method::GET, Action::Exceptions)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/logs", actions: &[(Method::GET, Action::Logs)] },
+    Endpoint {
+        path: "/api/v1/applications/{application_id}/environments/{environment_id}/deploys",
+        actions: &[(Method::GET, Action::Deploys), (Method::POST, Action::CreateDeploy)],
+    },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/releases", actions: &[(Method::GET, Action::Releases)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/users", actions: &[(Method::GET, Action::Users)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/tenants", actions: &[(Method::GET, Action::Tenants)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/spans", actions: &[(Method::GET, Action::Spans)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/series", actions: &[(Method::GET, Action::Series)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/visits", actions: &[(Method::GET, Action::Visits)] },
+    Endpoint { path: "/api/v1/applications/{application_id}/environments/{environment_id}/uptime", actions: &[(Method::GET, Action::Uptime)] },
+    Endpoint {
+        path: "/api/v1/applications/{application_id}/environments/{environment_id}/security_incidents",
+        actions: &[(Method::GET, Action::SecurityIncidents)],
+    },
+    Endpoint {
+        path: "/api/v1/applications/{application_id}/environments/{environment_id}/security_incidents/{id}",
+        actions: &[(Method::GET, Action::SecurityIncident)],
+    },
+    Endpoint { path: "/api/v1/issues", actions: &[(Method::GET, Action::Issues)] },
+    Endpoint {
+        path: "/api/v1/issues/{id}",
+        actions: &[(Method::GET, Action::Issue), (Method::PATCH, Action::UpdateIssue), (Method::PUT, Action::UpdateIssue)],
+    },
+    Endpoint { path: "/api/v1/issues/{issue_id}/comments", actions: &[(Method::POST, Action::CreateComment)] },
+];
+
 type Routed = (Action, Vec<(&'static str, String)>, Option<String>);
 
-fn route(method: &Method, path: &str) -> Option<Routed> {
-    let mut squeezed = String::with_capacity(path.len());
-    for c in path.chars() {
-        if !(c == '/' && squeezed.ends_with('/')) {
-            squeezed.push(c);
-        }
-    }
-    let path = squeezed.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(&squeezed);
-    let rest = path.strip_prefix("/api/v1/")?;
-    let mut segs: Vec<String> = rest.split('/').map(percent_decode).collect();
-    // `(.:format)` on the last segment.
-    let mut format = None;
-    if let Some(last) = segs.last_mut()
-        && let Some((base, fmt)) = last.split_once('.')
-    {
-        if base.is_empty() || fmt.is_empty() || fmt.contains('.') {
+/// Parse Rails path parameters, including the optional final .format.
+/// The offline compatibility harness uses the same endpoint table.
+fn route(method: &Method, path: &str, endpoint: Option<&Endpoint>) -> Option<Routed> {
+    let path = path.strip_prefix("/api/v1/")?;
+    let mut segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect();
+    let last = segments.last_mut()?;
+    let format = if let Some(dot) = last.rfind('.') {
+        let suffix = last.split_off(dot);
+        if suffix.len() == 1 {
             return None;
         }
-        format = Some(fmt.to_string());
-        *last = base.to_string();
-    }
-    if segs.iter().any(|s| s.is_empty() || s.contains('.')) {
+        Some(suffix[1..].to_owned())
+    } else {
+        None
+    };
+    if segments.iter().any(|segment| segment.is_empty() || segment.contains('.')) {
         return None;
     }
-    let get = matches!(*method, Method::GET | Method::HEAD);
-    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-    use Action::*;
-    let p = |pairs: &[(&'static str, &str)]| pairs.iter().map(|(k, v)| (*k, v.to_string())).collect::<Vec<_>>();
-    let found = match (s.as_slice(), get, method) {
-        (["me"], true, _) => (Me, vec![]),
-        (["accounts"], true, _) => (Accounts, vec![]),
-        (["applications"], true, _) => (Applications, vec![]),
-        (["applications", id], true, _) => (Application, p(&[("id", id)])),
-        (["applications", app, "environments", id], true, _) => (Environment, p(&[("application_id", app), ("id", id)])),
-        (["applications", app, "environments", env, tail @ ..], _, m) => {
-            let base = [("application_id", *app), ("environment_id", *env)];
-            let post = *m == Method::POST;
-            match (tail, get, post) {
-                (["summary"], true, _) => (Summary, p(&base)),
-                (["requests"], true, _) => (Requests, p(&base)),
-                (["requests", g], true, _) => (RequestGroup, p(&[base[0], base[1], ("group_hash", g)])),
-                (["executions", e], true, _) => (Execution, p(&[base[0], base[1], ("execution_id", e)])),
-                (["jobs"], true, _) => (Jobs, p(&base)),
-                (["queries"], true, _) => (Queries, p(&base)),
-                (["exceptions"], true, _) => (Exceptions, p(&base)),
-                (["logs"], true, _) => (Logs, p(&base)),
-                (["deploys"], true, _) => (Deploys, p(&base)),
-                (["deploys"], _, true) => (CreateDeploy, p(&base)),
-                (["releases"], true, _) => (Releases, p(&base)),
-                (["users"], true, _) => (Users, p(&base)),
-                (["tenants"], true, _) => (Tenants, p(&base)),
-                (["spans"], true, _) => (Spans, p(&base)),
-                (["series"], true, _) => (Series, p(&base)),
-                (["visits"], true, _) => (Visits, p(&base)),
-                (["uptime"], true, _) => (Uptime, p(&base)),
-                (["security_incidents"], true, _) => (SecurityIncidents, p(&base)),
-                (["security_incidents", id], true, _) => (SecurityIncident, p(&[base[0], base[1], ("id", id)])),
-                _ => return None,
+    let method = if *method == Method::HEAD { &Method::GET } else { method };
+    let resolve = |endpoint: &Endpoint| {
+        let action = endpoint.actions.iter().find(|(m, _)| m == method)?.1;
+        let mut params = Vec::new();
+        let mut values = segments.iter();
+        for pattern in endpoint.path.strip_prefix("/api/v1/")?.split('/') {
+            let value = values.next()?;
+            if let Some(key) = pattern.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
+                params.push((key, value.clone()));
+            } else if pattern != value {
+                return None;
             }
         }
-        (["issues"], true, _) => (Issues, vec![]),
-        (["issues", id], true, _) => (Issue, p(&[("id", id)])),
-        (["issues", id], false, m) if *m == Method::PATCH || *m == Method::PUT => (UpdateIssue, p(&[("id", id)])),
-        (["issues", id, "comments"], false, m) if *m == Method::POST => (CreateComment, p(&[("issue_id", id)])),
-        _ => return None,
+        values.next().is_none().then_some((action, params))
     };
-    Some((found.0, found.1, format))
+    let (action, params) = match endpoint {
+        Some(selected) => resolve(selected)?,
+        None => ENDPOINTS.iter().find_map(resolve)?,
+    };
+    Some((action, params, format))
 }
 
 /// Journey's path-parameter unescaping: %XX sequences, nothing else.
@@ -443,9 +471,22 @@ pub fn call(env: &Env, limit: &FixedWindow<(&'static str, i64)>, now: i64, req: 
 /// `call`, for a request that may carry the trusted proxy's verified claims
 /// instead of a token (Token::from_request).
 pub fn call_as(env: &Env, limit: &FixedWindow<(&'static str, i64)>, now: i64, req: &ApiRequest, proxied: Option<&Claims>) -> ApiResponse {
-    let Some((action, path_params, format)) = route(&req.method, &req.path) else {
+    let Some(routed) = route(&req.method, &req.path, None) else {
         return error_page(StatusCode::NOT_FOUND, &req.headers, route_format(&req.path), false);
     };
+    let authorization = req.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let token = Token::from_request(env.control, authorization, proxied, now).map_err(Into::into);
+    dispatch_as(env, limit, now, req, routed, token)
+}
+
+fn dispatch_as(
+    env: &Env,
+    limit: &FixedWindow<(&'static str, i64)>,
+    now: i64,
+    req: &ApiRequest,
+    (action, path_params, format): Routed,
+    token: laravel::Result<Option<Token>>,
+) -> ApiResponse {
     let format = format.unwrap_or_default();
     // Rails parses the body on the first `params` access, after the
     // before_actions that do not read params (authentication, scope, rate
@@ -453,8 +494,7 @@ pub fn call_as(env: &Env, limit: &FixedWindow<(&'static str, i64)>, now: i64, re
     // and MeController never reads params at all.
     let params = Params::parse(req, path_params);
     let readable = params.is_ok();
-    let authorization = req.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    match run(env, limit, now, action, authorization, proxied, params) {
+    match run(env, limit, now, action, token, params) {
         Ok(r) => render(&req.method, &req.headers, r.status, &r.body),
         Err(Halt::Json(status, body)) => render(&req.method, &req.headers, status, &body),
         Err(Halt::Page(status)) => error_page(status, &req.headers, &format, readable),
@@ -471,12 +511,16 @@ fn run(
     limit: &FixedWindow<(&'static str, i64)>,
     now: i64,
     action: Action,
-    authorization: Option<&str>,
-    proxied: Option<&Claims>,
+    token: laravel::Result<Option<Token>>,
     params: Result<Params, ()>,
 ) -> R<Rendered> {
     // ApiTokenAuthenticated#authenticate_user!, or the trusted proxy's user.
-    let token = Token::from_request(env.control, authorization, proxied, now)?.ok_or(Halt::Json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})))?;
+    let token = token
+        .map_err(|error| {
+            tracing::error!(%error, "API token lookup failed");
+            Halt::Page(StatusCode::INTERNAL_SERVER_ERROR)
+        })?
+        .ok_or(Halt::Json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})))?;
     if !(token.allows("api") && token.allows("read")) {
         return Err(Halt::Json(StatusCode::FORBIDDEN, json!({"error": "insufficient_scope"})));
     }

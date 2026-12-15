@@ -3,11 +3,8 @@
 //! `environment`, `window`, `range`, `step`, `steps`, `saved_views`) around
 //! one page function per controller action.
 //!
-//! The page props are p3-queries' (crates/server/src/dashboard/pages): each
-//! route names its component and a `PageFn`. Until that track merges, every
-//! page renders with the shared props only (`props_for` below returns an
-//! empty object), so the shell, sidebar and layouts load; the merge replaces
-//! `props_for` with a call into `dashboard::pages` (see the TODO).
+//! Laravel reads the account-scoped control rows. Telemetry page functions
+//! use the specialized per-environment readers in dashboard/pages.
 //!
 //! Saved views (SavedViewsController) are control rows and live here.
 
@@ -16,8 +13,10 @@
 use axum::extract::{Path, RawQuery};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use laravel::db;
 use laravel::routing::Router;
-use rusqlite::{OptionalExtension, params};
+#[cfg(test)]
+use rusqlite::params;
 use serde_json::{Value, json};
 
 use super::inertia::{Ctx, Redirect, t_json_opt};
@@ -94,6 +93,42 @@ pub struct Scoped {
     pub props: Value,
 }
 
+/// The dashboard never needs the ingest token digest or other environment
+/// settings. Read the public fields and the owning app in one scoped query.
+async fn find_environment(account: i64, app: i64, env: i64) -> laravel::Result<Option<Scoped>> {
+    #[derive(db::FromRow)]
+    struct EnvironmentRow {
+        id: i64,
+        name: String,
+        slug: String,
+        application_id: i64,
+        application_name: String,
+        issue_prefix: String,
+        last_seen_at: Option<String>,
+        paused: bool,
+        token_prefix: String,
+        repository_url: Option<String>,
+        default_branch: String,
+    }
+    let row = db::query!(
+        "SELECT e.id, e.name, e.slug, e.application_id, ap.name AS application_name, ap.issue_prefix,
+                e.last_seen_at, e.paused_at IS NOT NULL AS paused, e.token_prefix, ap.repository_url, ap.default_branch
+         FROM environments e JOIN applications ap ON ap.id = e.application_id
+         WHERE e.id = {env} AND ap.id = {app} AND ap.account_id = {account}"
+    )
+    .select_one_as::<EnvironmentRow>()
+    .await?;
+    Ok(row.map(|r| Scoped {
+        id: r.id,
+        application_id: r.application_id,
+        props: json!({"id": r.id, "name": r.name, "slug": r.slug, "application_id": r.application_id,
+                      "application_name": r.application_name, "issue_prefix": r.issue_prefix,
+                      "last_seen_at": t_json_opt(r.last_seen_at), "paused": r.paused, "token_prefix": r.token_prefix,
+                      "repository_url": r.repository_url, "default_branch": r.default_branch}),
+        slug: r.slug,
+    }))
+}
+
 pub(crate) async fn scope(cx: &Ctx, app: i64, env: i64) -> Result<Scoped, Response> {
     if cx.current.user.is_none() {
         return Err(cx.redirect(Redirect::to("/sign_in")));
@@ -101,34 +136,7 @@ pub(crate) async fn scope(cx: &Ctx, app: i64, env: i64) -> Result<Scoped, Respon
     let Some(account) = cx.current.account.as_ref().map(|a| a.id) else {
         return Err(cx.redirect(Redirect::to("/accounts/new").notice("Create an account to get started")));
     };
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.query_row(
-                    "SELECT e.id, e.name, e.slug, ap.id, ap.name, ap.issue_prefix, e.last_seen_at, e.paused_at IS NOT NULL, e.token_prefix,
-                            ap.repository_url, ap.default_branch
-                     FROM environments e JOIN applications ap ON ap.id = e.application_id
-                     WHERE e.id = ? AND ap.id = ? AND ap.account_id = ?",
-                    params![env, app, account],
-                    |r| {
-                        let slug: String = r.get(2)?;
-                        Ok(Scoped {
-                            id: r.get(0)?,
-                            slug: slug.clone(),
-                            application_id: r.get(3)?,
-                            props: json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "slug": slug, "application_id": r.get::<_, i64>(3)?,
-                                          "application_name": r.get::<_, String>(4)?, "issue_prefix": r.get::<_, String>(5)?,
-                                          "last_seen_at": t_json_opt(r.get(6)?), "paused": r.get::<_, bool>(7)?, "token_prefix": r.get::<_, String>(8)?,
-                                          "repository_url": r.get::<_, Option<String>>(9)?, "default_branch": r.get::<_, String>(10)?}),
-                        })
-                    },
-                )
-                .optional()
-            })
-        })
-        .await;
-    match r {
+    match find_environment(account, app, env).await {
         Ok(Some(s)) => Ok(s),
         Ok(None) => Err((StatusCode::NOT_FOUND, "Not Found").into_response()),
         Err(e) => {
@@ -138,10 +146,7 @@ pub(crate) async fn scope(cx: &Ctx, app: i64, env: i64) -> Result<Scoped, Respon
     }
 }
 
-/// Railwatch::Window + Telemetry::Aggregations.steps_for/default_step:
-/// the window shared props. p3-queries' `dashboard::window` is the full
-/// port (custom ranges, Ruby Time.zone.parse); this covers the presets and
-/// is replaced by `dashboard::shared_props(&ctx)` at the merge.
+/// Window, range, and step props shared by the environment pages.
 pub fn window_props(p: &Params, now: i64) -> Value {
     // The same window and step the page's data uses (dashboard::PageContext),
     // so a custom ?from=&to= range is what the frontend is told, not 24h.
@@ -152,22 +157,45 @@ pub fn window_props(p: &Params, now: i64) -> Value {
     json!({"window": w.key, "range": w.to_h(), "step": step, "steps": crate::dashboard::window::steps_for(w.from, w.to)})
 }
 
-/// SavedView.props_for(environment, user).
-fn saved_views(x: &rusqlite::Connection, env: i64, app: i64, user: i64, base_path: &str) -> rusqlite::Result<Vec<Value>> {
-    x.prepare(
-        "SELECT id, name, page, query, \"window\", params, pinned, shared, user_id FROM saved_views
-         WHERE environment_id = ?1 AND (shared = 1 OR user_id = ?2) ORDER BY name",
-    )?
-    .query_map(params![env, user], |r| {
-        let page: String = r.get(2)?;
-        let query: Option<String> = r.get(3)?;
-        let window: Option<String> = r.get(4)?;
-        let extra: Value = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(json!({}));
-        Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "page": page, "query": query, "window": window,
-                  "params": extra, "pinned": r.get::<_, bool>(6)?, "shared": r.get::<_, bool>(7)?, "mine": r.get::<_, i64>(8)? == user,
-                  "url": format!("{base_path}{}", saved_view_path(app, env, &page, window.as_deref(), query.as_deref(), &extra))}))
-    })?
-    .collect()
+#[laravel::model::model(table = "saved_views", connection = "control_writes")]
+struct SavedView {
+    id: i64,
+    environment_id: i64,
+    #[column("created_at")]
+    created: String,
+    #[column("updated_at")]
+    modified: String,
+    name: String,
+    page: String,
+    #[column("query")]
+    filter_query: Option<String>,
+    window: Option<String>,
+    params: String,
+    pinned: bool,
+    shared: bool,
+    user_id: i64,
+}
+
+/// SavedView.props_for(environment, user). Only called after the account
+/// and both path IDs have been checked by `scope`.
+async fn saved_views(scoped: &Scoped, user: i64, base_path: &str) -> laravel::Result<Vec<Value>> {
+    let (app, env) = (scoped.application_id, scoped.id);
+    let views = db::query!(
+        "SELECT id, environment_id, created_at, updated_at, name, page, query, \"window\", params, pinned, shared, user_id FROM saved_views
+         WHERE environment_id = {env} AND (shared = 1 OR user_id = {user}) ORDER BY name"
+    )
+    .select_as::<SavedView>()
+    .await?;
+    Ok(views
+        .into_iter()
+        .map(|view| {
+            let extra: Value = serde_json::from_str(&view.params).unwrap_or_else(|_| json!({}));
+            let path = saved_view_path(app, env, &view.page, view.window.as_deref(), view.filter_query.as_deref(), &extra);
+            json!({"id": view.id, "name": view.name, "page": view.page, "query": view.filter_query, "window": view.window,
+               "params": extra, "pinned": view.pinned, "shared": view.shared, "mine": view.user_id == user,
+               "url": format!("{base_path}{path}")})
+        })
+        .collect())
 }
 
 /// SavedView::PAGE_PATHS -> the index path with window, q and params.
@@ -215,13 +243,8 @@ pub const SAVED_VIEW_PAGES: [&str; 16] = [
     "notifications",
 ];
 
-/// Page props. Deploys index reads only control rows, so it is here; the
-/// rest are p3-queries'.
-///
-/// TODO(p3-queries merge): `dashboard::pages::<action>(&reader, &ctx,
-/// &control_data)` for every other `component`, mapping PageError::NotFound
-/// to 404 and ::Unprocessable to 422 (InertiaController's rescue_from
-/// InvalidCursor). Until then they render with the shared props only.
+/// Fetch the page's control data and tenant telemetry, mapping dashboard
+/// errors to the HTTP status codes the Inertia client expects.
 async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, segments: &[(String, String)]) -> Result<Value, Response> {
     use super::dashboard_bridge::{DbControl, page_fn};
     use crate::dashboard::PageError;
@@ -240,13 +263,6 @@ async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, 
     }
     let Some(f) = page_fn(component) else { return Ok(json!({})) };
     let env = scoped.id;
-    let control = match cx.state.db(move |c| c.with(|x| DbControl::load(x, env))).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(error = %e, "control rows failed");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response());
-        }
-    };
     // params[:x] for the query string and the route's own segments, as Rails merges them.
     // A `_`-prefixed key is the router's (`_environment_path`, `_logs_path`,
     // `_people_path`: paths the page functions render as links), never the
@@ -262,7 +278,10 @@ async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, 
     router_paths(&mut ctx, &cx.state.config.base_path, scoped.application_id, env, component);
     let state = cx.state.clone();
     let slug = scoped.slug.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    // Read the specialized dashboard snapshot and telemetry on one blocking
+    // task. Release the control DB lock before opening any tenant files.
+    let result = laravel::task::spawn_blocking(move || {
+        let control = state.control.with(|x| DbControl::load(x, env))?;
         let reader = state.readers.get(&slug).map_err(PageError::Sql)?;
         f(&reader, &ctx, &control)
     })
@@ -270,7 +289,7 @@ async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, 
     .unwrap_or_else(|e| Err(PageError::Unprocessable(format!("page task failed: {e}"))));
     match result {
         Ok(v) if component == "usage/show" => usage_control_props(cx, scoped, v).await,
-        Ok(v) if component == "overview/show" => uptime_overview_props(cx, scoped, v).await,
+        Ok(v) if component == "overview/show" => uptime_overview_props(scoped, v).await,
         Ok(v) => Ok(v),
         Err(PageError::NotFound) => Err((StatusCode::NOT_FOUND, "Not Found").into_response()),
         Err(PageError::Unprocessable(m)) => Err((StatusCode::UNPROCESSABLE_ENTITY, m).into_response()),
@@ -309,22 +328,21 @@ fn router_paths(ctx: &mut crate::dashboard::PageContext, base_path: &str, app: i
 
 /// The overview's uptime stat (Rust-only): how many enabled monitors are
 /// up and down, null without monitors so the stat stays hidden.
-async fn uptime_overview_props(cx: &Ctx, scoped: &Scoped, mut props: Value) -> Result<Value, Response> {
+async fn uptime_overview_props(scoped: &Scoped, mut props: Value) -> Result<Value, Response> {
+    #[derive(db::FromRow)]
+    struct MonitorStatus {
+        status: String,
+    }
     let env = scoped.id;
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let ms: Vec<String> = crate::uptime::monitors(x, env)?.into_iter().filter(|m| m.enabled).map(|m| m.status).collect();
-                let refs: Vec<&str> = ms.iter().map(String::as_str).collect();
-                Ok((ms.len(), ms.iter().filter(|s| *s == "down").count(), crate::uptime::overall(&refs)))
-            })
-        })
-        .await;
-    let (total, down, overall) = r.map_err(|e| {
-        tracing::error!(error = %e, "uptime summary failed");
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
-    })?;
+    let monitors =
+        db::query!("SELECT status FROM uptime_monitors WHERE environment_id = {env} AND enabled = 1").select_as::<MonitorStatus>().await.map_err(|e| {
+            tracing::error!(error = %e, "uptime summary failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+        })?;
+    let statuses: Vec<_> = monitors.iter().map(|m| m.status.as_str()).collect();
+    let total = statuses.len();
+    let down = statuses.iter().filter(|s| **s == "down").count();
+    let overall = crate::uptime::overall(&statuses);
     props["uptime"] = if total == 0 { Value::Null } else { json!({"monitors": total, "down": down, "status": overall}) };
     Ok(props)
 }
@@ -333,29 +351,28 @@ async fn uptime_overview_props(cx: &Ctx, scoped: &Scoped, mut props: Value) -> R
 /// retention, the account's events this month), `environment_events`,
 /// `db_bytes`. The quota is null when this server does not enforce one.
 async fn usage_control_props(cx: &Ctx, scoped: &Scoped, mut props: Value) -> Result<Value, Response> {
-    let Some(account) = cx.current.account.clone() else { return Ok(props) };
-    let env = scoped.id;
+    #[derive(db::FromRow)]
+    struct Usage {
+        account_events: i64,
+        environment_events: i64,
+    }
+    let Some(account) = cx.current.account.as_ref() else { return Ok(props) };
+    let (account_id, env) = (account.id, scoped.id);
     let month = format!("{}-01", crate::control::month_of(crate::time::now_micros()));
-    let counts = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let sum = |sql: &str, id: i64| x.query_row(sql, params![id, month], |r| r.get::<_, i64>(0));
-                Ok((
-                    sum(
-                        "SELECT COALESCE(SUM(m.events), 0) FROM ingest_usage_months m JOIN environments e ON e.id = m.environment_id
-                         JOIN applications ap ON ap.id = e.application_id WHERE ap.account_id = ?1 AND m.month = ?2",
-                        account.id,
-                    )?,
-                    sum("SELECT COALESCE(SUM(events), 0) FROM ingest_usage_months WHERE environment_id = ?1 AND month = ?2", env)?,
-                ))
-            })
-        })
-        .await;
-    let (account_events, environment_events) = counts.map_err(|e| {
+    // Both counts use the same snapshot, including the empty-month case.
+    let Usage { account_events, environment_events } = db::query!(
+        "SELECT COALESCE(SUM(m.events), 0) AS account_events,
+                COALESCE(SUM(m.events) FILTER (WHERE m.environment_id = {env}), 0) AS environment_events
+         FROM ingest_usage_months m JOIN environments e ON e.id = m.environment_id
+         JOIN applications ap ON ap.id = e.application_id WHERE ap.account_id = {account_id} AND m.month = {month}"
+    )
+    .select_one_as::<Usage>()
+    .await
+    .map_err(|e| {
         tracing::error!(error = %e, "usage counts failed");
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
-    })?;
+    })?
+    .expect("an aggregate without GROUP BY returns a row");
     let quota = if cx.state.config.enforce_quota { Some(account.monthly_event_quota) } else { None };
     props["account"] = json!({"plan": account.plan, "monthly_event_quota": quota, "additional_events_cap": account.additional_events_cap,
                               "retention_days": account.retention_days, "events_this_month": account_events});
@@ -372,9 +389,7 @@ async fn page(cx: Ctx, component: &'static str, segments: Vec<(String, String)>,
         Err(r) => return r,
     };
     let params = Params::from_query(q.as_deref());
-    let user = cx.user_id();
-    let base = cx.state.config.base_path.clone();
-    let views = match cx.state.db(move |c| c.with(|x| saved_views(x, env, app, user, &base))).await {
+    let views = match saved_views(&scoped, cx.user_id(), &cx.state.config.base_path).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "saved views failed");
@@ -402,15 +417,7 @@ async fn saved_view_create(cx: Ctx, Path((app, env)): Path<(i64, i64)>, p: Param
     let fallback = format!("/apps/{}/envs/{}", scoped.application_id, scoped.id);
     let name = p.s("name");
     let page = p.s("page");
-    let mut errors = Vec::new();
-    if name.trim().is_empty() {
-        errors.push(("name".to_string(), "can't be blank".to_string()));
-    } else if name.chars().count() > 80 {
-        errors.push(("name".to_string(), "is too long (maximum is 80 characters)".to_string()));
-    }
-    if !SAVED_VIEW_PAGES.contains(&page.as_str()) {
-        errors.push(("page".to_string(), "is not included in the list".to_string()));
-    }
+    let errors = crate::control::validation::saved_view_errors(&name, &page, SAVED_VIEW_PAGES);
     if !errors.is_empty() {
         return cx.redirect(Redirect::to(cx.back_or(&fallback)).errors(errors));
     }
@@ -420,17 +427,19 @@ async fn saved_view_create(cx: Ctx, Path((app, env)): Path<(i64, i64)>, p: Param
     let pinned = p.bool("pinned").unwrap_or(true);
     let shared = p.bool("shared").unwrap_or(true);
     let user = cx.user_id();
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.execute(
-                    "INSERT INTO saved_views (environment_id, user_id, name, page, query, \"window\", params, pinned, shared, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-                    params![env, user, name, page, query, window, extra.to_string(), pinned, shared, now_db()],
-                )
-            })
-        })
+    let now = now_db();
+    let r = SavedView::create()
+        .environment_id(env)
+        .user_id(user)
+        .name(name)
+        .page(page)
+        .filter_query(query)
+        .window(window)
+        .params(extra.to_string())
+        .pinned(pinned)
+        .shared(shared)
+        .created(now.clone())
+        .modified(now)
         .await;
     match r {
         Ok(_) => cx.redirect(Redirect::to(cx.back_or(&fallback)).notice("View saved")),
@@ -445,21 +454,29 @@ async fn saved_view_create(cx: Ctx, Path((app, env)): Path<(i64, i64)>, p: Param
 async fn editable(cx: &Ctx, env: i64, id: i64) -> Result<(), Response> {
     let user = cx.user_id();
     let account = cx.account_id();
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let owner: Option<i64> =
-                    x.query_row("SELECT user_id FROM saved_views WHERE id = ? AND environment_id = ?", params![id, env], |r| r.get(0)).optional()?;
-                let role = crate::control::membership_role(x, account, user)?;
-                Ok((owner, role))
-            })
-        })
-        .await;
-    match r {
-        Ok((None, _)) => Err((StatusCode::NOT_FOUND, "Not Found").into_response()),
-        Ok((Some(o), role)) if o == user || matches!(cx.current.effective_role(role.clone()).as_deref(), Some("owner" | "admin")) => Ok(()),
-        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
+    #[derive(db::FromRow)]
+    struct ViewAccess {
+        owner: i64,
+        role: String,
+    }
+    let access = db::query!(
+        "SELECT v.user_id AS owner, m.role FROM saved_views v
+         JOIN environments e ON e.id = v.environment_id
+         JOIN applications ap ON ap.id = e.application_id
+         JOIN memberships m ON m.account_id = ap.account_id AND m.user_id = {user}
+         WHERE v.id = {id} AND v.environment_id = {env} AND ap.account_id = {account}"
+    )
+    .select_one_as::<ViewAccess>()
+    .await;
+    match access {
+        Ok(None) => Err((StatusCode::NOT_FOUND, "Not Found").into_response()),
+        Ok(Some(view)) => {
+            if view.owner == user || matches!(cx.current.effective_role(Some(view.role)).as_deref(), Some("owner" | "admin")) {
+                Ok(())
+            } else {
+                Err(StatusCode::FORBIDDEN.into_response())
+            }
+        }
         Err(e) => {
             tracing::error!(error = %e, "saved view lookup failed");
             Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response())
@@ -482,17 +499,17 @@ async fn saved_view_update(cx: Ctx, Path((app, env, id)): Path<(i64, i64, i64)>,
     }
     let pinned = p.bool("pinned");
     let shared = p.bool("shared");
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.execute(
-                    "UPDATE saved_views SET name = COALESCE(?, name), pinned = COALESCE(?, pinned), shared = COALESCE(?, shared), updated_at = ? WHERE id = ?",
-                    params![name, pinned, shared, now_db(), id],
-                )
-            })
-        })
-        .await;
+    let mut update = SavedView::query().filter(SavedView::id.eq(id) & SavedView::environment_id.eq(env)).update().modified(now_db());
+    if let Some(name) = name {
+        update = update.name(name);
+    }
+    if let Some(pinned) = pinned {
+        update = update.pinned(pinned);
+    }
+    if let Some(shared) = shared {
+        update = update.shared(shared);
+    }
+    let r = update.await;
     match r {
         Ok(_) => cx.redirect(Redirect::to(cx.back_or(&fallback)).notice("View updated")),
         Err(e) => {
@@ -511,7 +528,7 @@ async fn saved_view_destroy(cx: Ctx, Path((app, env, id)): Path<(i64, i64, i64)>
         return r;
     }
     let fallback = format!("/apps/{}/envs/{}", scoped.application_id, scoped.id);
-    match cx.state.db(move |c| c.with(|x| x.execute("DELETE FROM saved_views WHERE id = ?", [id]))).await {
+    match SavedView::query().filter(SavedView::id.eq(id) & SavedView::environment_id.eq(env)).delete().await {
         Ok(_) => cx.redirect(Redirect::to(cx.back_or(&fallback)).notice("View deleted")),
         Err(e) => {
             tracing::error!(error = %e, "deleting a view failed");
@@ -546,6 +563,61 @@ mod tests {
         assert_eq!(w["range"]["from"], "2026-10-01T00:00:00.000000Z");
         assert_eq!(w["range"]["to"], "2026-10-03T00:00:00.000000Z");
         assert_eq!(w["step"], "1h");
+    }
+
+    #[tokio::test]
+    async fn laravel_reads_scope_the_environment_and_order_only_visible_views() {
+        use crate::control::{Control, create_account, create_environment, insert_application, insert_membership, insert_user, test_password};
+        let dir = std::env::temp_dir().join(format!("rw-views-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = Control::open(&dir.join("control.sqlite3")).unwrap();
+        let (account, app, production, user) = control
+            .tx(|tx| {
+                let user = insert_user(tx, "Alice", "alice@example.test", &test_password(), true)?;
+                let other = insert_user(tx, "Bob", "bob@example.test", &test_password(), true)?;
+                let account = create_account(tx, "Shop", user)?;
+                insert_membership(tx, account, other, "member")?;
+                let app = insert_application(tx, account, "Store", "store", "STR", None, "main")?;
+                let (production, _) = create_environment(tx, app, "production")?;
+                let (staging, _) = create_environment(tx, app, "staging")?;
+                tx.execute("UPDATE environments SET paused_at = '2026-03-04', last_seen_at = '2026-03-04 09:10:11.123456' WHERE id = ?", [production])?;
+                for (env, owner, name, shared) in [
+                    (production, user, "Mine", false),
+                    (production, other, "Everyone", true),
+                    (production, other, "Other private", false),
+                    (staging, user, "Other environment", true),
+                ] {
+                    tx.execute(
+                        r#"INSERT INTO saved_views (environment_id, user_id, name, shared, page, "window", query, params, pinned, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, 'people', '7d', 'a b', '{"sort":"p95"}', 1, '2026-03-04', '2026-03-04')"#,
+                        params![env, owner, name, shared],
+                    )?;
+                }
+                Ok((account, app, production, user))
+            })
+            .unwrap();
+        control
+            .application()
+            .scope(async || {
+                assert!(find_environment(account + 1, app, production).await.unwrap().is_none());
+                assert!(find_environment(account, app + 1, production).await.unwrap().is_none());
+                let scoped = find_environment(account, app, production).await.unwrap().unwrap();
+                assert_eq!(scoped.props["paused"], true);
+                assert_eq!(scoped.props["last_seen_at"], "2026-03-04T09:10:11.123Z");
+                assert_eq!(scoped.props["application_name"], "Store");
+                assert!(scoped.props.get("token_digest").is_none());
+                let views = saved_views(&scoped, user, "/railwatch").await.unwrap();
+                assert_eq!(views.len(), 2);
+                assert_eq!(views[0]["name"], "Everyone");
+                assert_eq!(views[0]["mine"], false);
+                assert_eq!(views[1]["name"], "Mine");
+                assert_eq!(views[1]["mine"], true);
+                assert_eq!(views[1]["shared"], false);
+                assert_eq!(views[1]["url"], format!("/railwatch/apps/{app}/envs/{production}/users?window=7d&q=a+b&sort=p95"));
+            })
+            .await;
+        drop(control);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

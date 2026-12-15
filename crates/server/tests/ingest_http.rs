@@ -70,7 +70,7 @@ fn start(ip_limit: u64, env_limit: u64) -> Server {
             });
             tokio::spawn(followups::run(c2, rx));
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-            axum::serve(listener, http::router(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+            axum::serve(listener, http::router(state).await.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
     });
     let disk = disk_rx.recv().unwrap();
@@ -520,4 +520,22 @@ fn a_flood_of_up_reads_the_control_database_at_most_once_a_second() {
     // One read per started second, however the 200 requests were spread.
     let allowed = started.elapsed().as_secs() + 1;
     assert!(reads >= 1 && reads <= allowed, "{reads} reads for 200 requests in {:?}", started.elapsed());
+}
+
+#[test]
+fn laravel_ingestion_preserves_aliases_and_counts_wrong_methods_without_mounting_web() {
+    let s = start(1, 0);
+    let headers = [
+        ("Authorization", format!("Bearer {}", s.token)),
+        ("Content-Type", "application/x-ndjson".into()),
+        ("Content-Encoding", "gzip".into()),
+        ("X-Railwatch-Version", "0.9.0".into()),
+    ];
+    for path in ["/sign_in", "/api/v1/me", "/mcp", "/dashboard"] {
+        assert_eq!(request(s.addr, "GET", path, &headers, b"").0, 404, "{path}");
+    }
+    assert_eq!(request(s.addr, "GET", "/ingest/ping.json/", &headers, b"").0, 200);
+    assert_eq!(request(s.addr, "POST", "/ingest.json/", &headers, &gzip(b" \n")).0, 200);
+    assert_eq!(request(s.addr, "POST", "/ingest/ping", &headers, b"").0, 404);
+    assert_eq!(request(s.addr, "GET", "/ingest/ping", &headers, b"").0, 429);
 }

@@ -19,6 +19,12 @@ pub struct DigestMail {
     pub html: String,
 }
 
+impl laravel::mail::Mailable for DigestMail {
+    fn build(&self) -> laravel::Result<laravel::mail::Message> {
+        Ok(laravel::mail::Message::new().to(&self.to).subject(&self.subject).text(self.text.as_str()).html(self.html.as_str()))
+    }
+}
+
 /// `DigestMailer.with(user:, account:, digest:).weekly`. `base_url` is the
 /// server's public URL (config `url`), the host of every link.
 pub fn weekly(base_url: &str, user_name: &str, user_email: &str, account_name: &str, environments: &[EnvDigest]) -> DigestMail {

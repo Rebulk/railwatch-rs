@@ -1,5 +1,8 @@
 # Plan (2026-10-13)
 
+This is the original spike plan. For the current Laravel Rust and Inertia
+architecture, see [The web app](../README.md#the-web-app).
+
 Decisions: plain axum from scratch + inertia-omega (rev 06754a7) for Inertia;
 telemetry SQLite schema byte-identical to the railwatch gem's; phased with gates; built as a spike, then hardened for release.
 

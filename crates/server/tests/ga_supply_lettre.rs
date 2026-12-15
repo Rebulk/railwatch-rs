@@ -99,3 +99,28 @@ async fn a_quoted_local_part_does_not_change_the_envelope_recipient() {
     let r = String::from_utf8_lossy(&raw.lock().unwrap()).into_owned();
     assert!(!r.contains("RCPT TO:<victim@example.test>"), "the envelope differs from the address given: {r:?}");
 }
+
+/// Both account mail and the scheduler share an application-scoped SMTP
+/// transport. Shutdown must wait for the accepted background delivery.
+#[tokio::test]
+async fn the_account_mail_and_multipart_digest_reach_the_configured_smtp_server() {
+    use railwatch_server::web::{digest_mailer, mailer};
+
+    let (port, raw) = fake_smtp().await;
+    let builder = laravel::Application::configure().replace_env(Default::default()).with_env("CACHE_STORE", "memory");
+    let app = mailer::configure(builder, Some(&smtp(port))).create();
+    let web = Mailer::for_app(&app).unwrap();
+    mailer::deliver_later(Some(&web), mailer::email_verification("https://rw.example.test", "ada@example.test", "test-code")).await;
+    mailer::drain(&app).await;
+    let account = String::from_utf8_lossy(&raw.lock().unwrap()).to_ascii_lowercase();
+    assert!(account.contains("rcpt to:<ada@example.test>") && account.contains("subject: verify your email"), "{account}");
+    let scheduler = Mailer::for_app(&app).unwrap();
+    let digest = digest_mailer::weekly("https://rw.example.test", "Bob", "bob@example.test", "Acme", &[]);
+    scheduler.send(&digest).await.unwrap();
+    let messages = String::from_utf8_lossy(&raw.lock().unwrap()).to_ascii_lowercase();
+    assert_eq!(messages.matches("mail from:<railwatch@example.test>").count(), 2);
+    assert!(messages.contains("rcpt to:<bob@example.test>"), "{messages}");
+    let (_, alternatives) = messages.split_once("multipart/alternative").expect("multipart digest");
+    let (_, html) = alternatives.split_once("text/plain").expect("plain text first");
+    assert!(html.contains("text/html"), "HTML alternative second");
+}

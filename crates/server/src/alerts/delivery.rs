@@ -4,6 +4,7 @@
 //! for a linear integration fails with a message saying so).
 
 use hmac::{Hmac, Mac};
+use laravel::{mail, notification};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::Sha256;
 
@@ -464,8 +465,50 @@ pub fn webhook_headers(json: &str, secret: Option<&str>, event_id: &str, now_sec
     headers
 }
 
-async fn post(url: &str, body: &Value, secret: Option<&str>, event_id: &str, kind: Kind) -> Result<(), String> {
-    let json = rjson::generate(body).map_err(|e| e.0)?;
+// Both webhooks and incoming Slack hooks must use Railwatch's outbound
+// destination policy, response limits and exact Ruby JSON encoding.
+#[derive(Clone, Copy)]
+struct HttpChannel;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum Destination {
+    Webhook { url: String, secret: Option<String>, event_id: String },
+    Slack { url: String },
+}
+
+impl notification::Channel for HttpChannel {
+    const NAME: &'static str = "railwatch.webhook";
+    type Route = Destination;
+    type Message = String;
+
+    async fn send(route: Destination, json: String) -> laravel::Result<()> {
+        match route {
+            Destination::Webhook { url, secret, event_id } => post(&url, json, secret.as_deref(), &event_id, Kind::Webhook).await,
+            Destination::Slack { url } => post(&url, json, None, "", Kind::Slack).await,
+        }
+        .map_err(laravel::Error::msg)
+    }
+}
+
+impl notification::Receives<HttpChannel> for Destination {
+    fn route(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+}
+
+struct HttpAlert(Value);
+
+impl notification::Notification<Destination> for HttpAlert {
+    type Channels = HttpChannel;
+}
+
+impl notification::ToChannel<HttpChannel, Destination> for HttpAlert {
+    fn message(&self, _: &Destination) -> laravel::Result<impl Into<String>> {
+        rjson::generate(&self.0).map_err(|e| laravel::Error::msg(e.0))
+    }
+}
+
+async fn post(url: &str, json: String, secret: Option<&str>, event_id: &str, kind: Kind) -> Result<(), String> {
     let headers = webhook_headers(&json, secret, event_id, crate::time::now_micros() / 1_000_000);
     let res = outbound_http::post_json(url, json, &headers, kind).await?;
     if (200..300).contains(&res.status) {
@@ -497,27 +540,61 @@ pub fn error_with_class(message: &str) -> String {
     format!("{class}: {message}")
 }
 
-/// Integration#deliver. Email goes through the server's SMTP settings
-/// (`smtp_*` / RAILWATCH_SMTP_*, the same as sign-in mail); without SMTP an
-/// email alert fails visibly.
-pub async fn deliver(ctx: &Context, smtp: Option<&crate::config::Smtp>) -> Result<(), String> {
-    if let Some(e) = &ctx.settings_error {
-        return Err(e.clone());
-    }
-    let s = |k: &str| pstr(&ctx.settings, k);
-    match ctx.integration_kind.as_str() {
-        "webhook" => post(&s("url").ok_or("webhook has no url")?, &ctx.webhook_body(), s("secret").as_deref(), &ctx.alert.delivery_key, Kind::Webhook).await,
-        "slack" => post(&s("webhook_url").ok_or("slack has no webhook_url")?, &ctx.slack_body(), None, "", Kind::Slack).await,
-        "email" => send_email(&recipient(&ctx.settings)?, ctx, smtp).await,
-        "linear" => Err("Linear delivery is not supported by railwatch-rs".into()),
-        other => Err(format!("unknown integration kind {other}")),
+struct EmailRecipient(String);
+
+impl notification::ReceivesMail for EmailRecipient {
+    fn mail_address(&self) -> Option<mail::Address> {
+        Some(mail::Address::new(&self.0))
     }
 }
 
-/// AlertMailer#issue_alert: plain text, subject "[Railwatch] <text>".
-async fn send_email(to: &str, ctx: &Context, smtp: Option<&crate::config::Smtp>) -> Result<(), String> {
-    let smtp = smtp.ok_or("email alerts need SMTP: set smtp_address (RAILWATCH_SMTP_ADDRESS) and friends; see `railwatch doctor`")?;
-    crate::web::mailer::Mailer::new(smtp)?.send(&alert_mail(to, ctx)).await
+struct EmailAlert {
+    subject: String,
+    text: String,
+}
+
+impl notification::Notification<EmailRecipient> for EmailAlert {
+    type Channels = notification::Mail;
+}
+
+impl notification::ToMail<EmailRecipient> for EmailAlert {
+    fn mail(&self, _: &EmailRecipient) -> laravel::Result<impl mail::Mailable> {
+        Ok(mail::Message::new().subject(&self.subject).text(self.text.as_str()))
+    }
+}
+
+/// The outbox owns retries and holds the lease until the channel has
+/// acknowledged delivery. Never enqueue a second job for an alert.
+pub async fn deliver(ctx: &Context, control: &crate::control::Control) -> Result<(), String> {
+    if let Some(e) = &ctx.settings_error {
+        return Err(e.clone());
+    }
+    let app = control.application();
+    app.boot().await.map_err(|e| e.to_string())?;
+    app.scope(async || {
+        let s = |k: &str| pstr(&ctx.settings, k);
+        match ctx.integration_kind.as_str() {
+            "webhook" => {
+                let route = Destination::Webhook { url: s("url").ok_or("webhook has no url")?, secret: s("secret"), event_id: ctx.alert.delivery_key.clone() };
+                notification::to(&route).send(HttpAlert(ctx.webhook_body())).await
+            }
+            "slack" => {
+                let route = Destination::Slack { url: s("webhook_url").ok_or("slack has no webhook_url")? };
+                notification::to(&route).send(HttpAlert(ctx.slack_body())).await
+            }
+            "email" => {
+                let to = EmailRecipient(recipient(&ctx.settings)?);
+                if control.alerting().and_then(|a| a.smtp.as_ref()).is_none() {
+                    return Err("email alerts need SMTP: set smtp_address (RAILWATCH_SMTP_ADDRESS) and friends; see `railwatch doctor`".into());
+                }
+                notification::to(&to).send(alert_mail(ctx)).await
+            }
+            "linear" => return Err("Linear delivery is not supported by railwatch-rs".into()),
+            other => return Err(format!("unknown integration kind {other}")),
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// An email integration's `to`, trimmed as integration::validate trimmed it
@@ -527,9 +604,9 @@ fn recipient(settings: &Value) -> Result<String, String> {
 }
 
 /// The alert email: the text (telemetry, so on one line) and the link.
-fn alert_mail(to: &str, ctx: &Context) -> crate::web::mailer::Mail {
+fn alert_mail(ctx: &Context) -> EmailAlert {
     let text = crate::web::mailer::one_line(&ctx.text());
-    crate::web::mailer::Mail { to: to.to_string(), subject: format!("[Railwatch] {}", first(&text, 120)), text: format!("{text}\n\n{}\n", ctx.link()) }
+    EmailAlert { subject: format!("[Railwatch] {}", first(&text, 120)), text: format!("{text}\n\n{}\n", ctx.link()) }
 }
 
 #[cfg(test)]
@@ -562,6 +639,15 @@ mod tests {
     /// a telemetry file, a webhook integration, and an exception issue whose
     /// occurrence has `in_app` frames of `code_len` characters of code each.
     fn seeded(name: &str, in_app: usize, code_len: usize) -> (std::path::PathBuf, crate::control::Control, i64, i64) {
+        seeded_with_smtp(name, in_app, code_len, None)
+    }
+
+    fn seeded_with_smtp(
+        name: &str,
+        in_app: usize,
+        code_len: usize,
+        smtp: Option<crate::config::Smtp>,
+    ) -> (std::path::PathBuf, crate::control::Control, i64, i64) {
         use crate::control::{Control, create_account, create_environment, insert_application, insert_user, test_password};
         let dir = std::env::temp_dir().join(format!("rw-webhook-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -615,7 +701,7 @@ mod tests {
                 Ok(x.last_insert_rowid())
             })
             .unwrap();
-        c.configure_alerting(super::super::integration::Alerting { cipher, smtp: None, url: "https://rw.example.com/monitoring".into(), deliver: true });
+        c.configure_alerting(super::super::integration::Alerting { cipher, smtp, url: "https://rw.example.com/monitoring".into(), deliver: true });
         (dir, c, integration, issue)
     }
 
@@ -632,6 +718,61 @@ mod tests {
         let json = rjson::generate(&ctx.webhook_body()).unwrap();
         let key = ctx.alert.delivery_key.clone();
         (serde_json::from_str(&json).unwrap(), key, ctx)
+    }
+
+    #[tokio::test]
+    async fn laravel_routes_each_integration_without_queueing_a_second_delivery() {
+        let smtp = crate::config::Smtp {
+            address: "127.0.0.1".into(),
+            port: 25,
+            username: None,
+            password: None,
+            security: "none".into(),
+            from: "Railwatch <alerts@example.com>".into(),
+        };
+        let (dir, c, integration, issue) = seeded_with_smtp("notify", 1, 10, Some(smtp));
+        let (_, key, mut ctx) = delivered(&c, &dir, integration, issue);
+        let fake = c.application().scope(async || notification::fake()).await;
+        deliver(&ctx, &c).await.unwrap();
+        let route = Destination::Webhook { url: "https://hooks.example.com/railwatch".into(), secret: Some("s3cret".into()), event_id: key };
+        let body = rjson::generate(&ctx.webhook_body()).unwrap();
+        fake.assert_sent_to_where::<HttpAlert>(&route, |sent| !sent.queued() && sent.message::<HttpChannel>() == Some(&body));
+
+        ctx.integration_kind = "slack".into();
+        ctx.settings = crate::rhash! { "webhook_url" => "https://hooks.slack.com/services/test" };
+        deliver(&ctx, &c).await.unwrap();
+        let route = Destination::Slack { url: "https://hooks.slack.com/services/test".into() };
+        let body = rjson::generate(&ctx.slack_body()).unwrap();
+        fake.assert_sent_to_where::<HttpAlert>(&route, |sent| !sent.queued() && sent.message::<HttpChannel>() == Some(&body));
+        fake.assert_sent_times::<HttpAlert>(2);
+
+        ctx.integration_kind = "email".into();
+        ctx.settings = crate::rhash! { "to" => " ops@example.com " };
+        deliver(&ctx, &c).await.unwrap();
+        let expected = alert_mail(&ctx);
+        fake.assert_sent_where::<EmailAlert>(|sent| {
+            let mail = sent.mail().unwrap();
+            !sent.queued()
+                && mail.from().email() == "alerts@example.com"
+                && mail.to().len() == 1
+                && mail.has_to("ops@example.com")
+                && mail.subject() == expected.subject
+                && mail.text() == Some(expected.text.as_str())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn channel_errors_keep_the_delivery_failure_for_the_outbox() {
+        let (dir, c, integration, issue) = seeded("notify-error", 1, 10);
+        let (_, _, mut ctx) = delivered(&c, &dir, integration, issue);
+        ctx.settings = crate::rhash! { "url" => "http://example.invalid/" };
+        let error = deliver(&ctx, &c).await.unwrap_err();
+        assert!(error_with_class(&error).starts_with("Alerts::OutboundHttp::UnsafeDestination: destination must be"), "{error}");
+        ctx.integration_kind = "email".into();
+        ctx.settings = crate::rhash! { "to" => "ops@example.com" };
+        assert!(deliver(&ctx, &c).await.unwrap_err().starts_with("email alerts need SMTP"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -717,7 +858,7 @@ mod tests {
         c.with(|x| x.execute("UPDATE issues SET title = ? WHERE id = ?", rusqlite::params!["x\r.\r\nMAIL FROM:<a@evil.test>\nRCPT TO:<s@evil.test>", issue]))
             .unwrap();
         let (_, _, ctx) = delivered(&c, &dir, integration, issue);
-        let mail = alert_mail("ops@example.com", &ctx);
+        let mail = alert_mail(&ctx);
         assert!(!mail.text.contains('\r') && !mail.subject.contains(['\r', '\n']), "{:?} {:?}", mail.subject, mail.text);
         assert_eq!(mail.text.lines().count(), 3, "the text, a blank line, the link: {:?}", mail.text);
         assert!(mail.text.starts_with("New issue SHOP-12 in production: x . MAIL FROM:<a@evil.test> RCPT TO:<s@evil.test>\n"), "{:?}", mail.text);

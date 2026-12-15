@@ -1,4 +1,43 @@
-# Efficiency pass driven by flamegraphs (branch perf, from main 7b18e5c)
+# Laravel Rust migration checks
+
+Use two Linux release builds with the same frontend, toolchain and build
+settings. Build the baseline at `8a0c3b3` and use its `rw-load` for both
+binaries. The examples assume the baseline executables are in `/tmp/before`.
+The scripts need Python 3.11 or later and use temporary installations and
+synthetic data. Select an existing directory on the device under test.
+
+```sh
+python3 -I bench/perf/framework.py --work-dir /dev/shm --check-upgrade \
+  --load /tmp/before/rw-load --samples 50 --rounds 6 --batches 400 \
+  /tmp/before/railwatch target/release/railwatch > /tmp/framework.json
+python3 -I bench/perf/storage.py --work-dir /dev/shm --rounds 3 --size-mib 64 \
+  /tmp/before/railwatch target/release/railwatch > /tmp/storage.json
+RAILWATCH_BENCH_SCANS=1 cargo test --locked -p railwatch-server --lib detector_selection -- --nocapture
+```
+
+- `--check-upgrade` starts the baseline, candidate and baseline again on
+  the same data directory. It checks the existing browser session, API,
+  MCP and ingestion credentials, a view saved by the candidate, SQLite
+  integrity and foreign keys.
+- Each timed round alternates the order of fresh installations and uses the
+  same input seed for both. The default concurrency is four requests with
+  500 gzip-compressed records each. The harness checks the accepted event
+  count, then times signed-in HTTP reads after one warm-up. The JSON includes
+  executable hashes, raw rounds, CPU time, server RSS and median results.
+  Repeat on a disk-backed directory to include host I/O. Compare like
+  filesystems and batch counts, especially for tail latency.
+- The loopback S3 fixture checks signatures and multipart uploads. Each
+  binary restores the other binary's backup. The test verifies SQLite
+  integrity and a payload digest and measures peak RSS for each process.
+  Timings exclude a real provider's network latency.
+- The detector test compares the original per-environment scan and one
+  statement across 1,000 environments. It checks identical results before
+  reporting timings. The dashboard regression test
+  `dashboard_counts_and_lists_only_open_issues_of_the_account` also checks
+  that the overview and recent issues take two control reads. A full page
+  adds one account switcher query, plus authentication and tenant file reads.
+
+# Earlier efficiency pass driven by flamegraphs (branch perf, from main 7b18e5c)
 
 ## Method
 
