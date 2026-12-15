@@ -132,8 +132,7 @@ async fn alert_rules_props(account: i64) -> laravel::Result<Vec<Value>> {
 /// The sidebar's ordered application tree also supplies both selectors.
 /// Keep an empty list for applications that have no environments yet.
 async fn index_props(account: i64, integrations: Vec<Value>) -> laravel::Result<(Value, Vec<NavigationApplication>)> {
-    let alert_rules = alert_rules_props(account).await?;
-    let apps = navigation_applications(account, false).await?;
+    let (alert_rules, apps) = tokio::try_join!(alert_rules_props(account), navigation_applications(account, false))?;
     let mut environment_options = Map::new();
     let mut application_options = Vec::with_capacity(apps.len());
     for app in &apps {
@@ -141,13 +140,15 @@ async fn index_props(account: i64, integrations: Vec<Value>) -> laravel::Result<
         let envs = app.environments.iter().map(|e| json!({"id": e.id, "name": e.name})).collect();
         environment_options.insert(app.id.to_string(), Value::Array(envs));
     }
-    let props = json!({
-        "integrations": integrations, "alert_rules": alert_rules,
-        "application_options": application_options, "environment_options": environment_options,
+    let mut props = json!({
         "issue_kinds": ISSUE_KINDS, "priorities": PRIORITIES,
         "events": rules::EVENTS, "kinds": integration::KINDS,
         "linear_oauth_enabled": false,
     });
+    props["integrations"] = Value::Array(integrations);
+    props["alert_rules"] = Value::Array(alert_rules);
+    props["application_options"] = Value::Array(application_options);
+    props["environment_options"] = Value::Object(environment_options);
     Ok((props, apps))
 }
 

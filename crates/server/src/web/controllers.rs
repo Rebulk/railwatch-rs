@@ -487,17 +487,19 @@ async fn destructive_authentication(cx: &Ctx, password: &str) -> bool {
     }
     let password = password.to_string();
     let session = cx.current.session.as_ref().map(|s| s.id);
-    cx.state
-        .db(move |c| {
-            if !control::verify_password(&password, &user.password_digest) {
-                return false;
-            }
-            if let Some(s) = session {
-                let _ = c.with(|x| x.execute("UPDATE sessions SET authenticated_at = ?1, updated_at = ?1 WHERE id = ?2", params![now_db(), s]));
-            }
-            true
-        })
-        .await
+    let valid = tokio::task::spawn_blocking(move || control::verify_password(&password, &user.password_digest)).await.unwrap_or(false);
+    if valid && let Some(id) = session {
+        let now = now_db();
+        let stamp = async {
+            let writer = db::connection("control_writes")?;
+            db::query!(writer, "UPDATE sessions SET authenticated_at = {now}, updated_at = {now} WHERE id = {id}").update().await
+        }
+        .await;
+        if let Err(error) = stamp {
+            tracing::error!(%error, "could not record recent authentication");
+        }
+    }
+    valid
 }
 
 // ---------------------------------------------------------------------------
@@ -513,7 +515,7 @@ async fn email_verification_show(cx: Ctx, p: Params) -> Response {
     // The link proves ONE address; the write names it (mark_email_verified),
     // because the account's address can change between the check and here.
     let verified = match proven {
-        Some((id, email)) => cx.state.db(move |c| c.with(|x| control::mark_email_verified(x, id, &email))).await.unwrap_or(false),
+        Some((id, email)) => control::mark_email_verified(id, &email).await.unwrap_or(false),
         None => false,
     };
     if verified {
@@ -549,6 +551,22 @@ async fn password_reset_edit(cx: Ctx, p: Params) -> Response {
     }
 }
 
+/// Claim the cooldown and read the current password binding atomically.
+async fn claim_password_reset(email: &str) -> laravel::Result<Option<(i64, String, String)>> {
+    let writer = db::connection("control_writes")?;
+    let now = crate::time::now_micros();
+    let cutoff = crate::time::quoted_date_micros(now - 600_000_000);
+    let sent = crate::time::quoted_date_micros(now);
+    db::query!(
+        writer,
+        "UPDATE users SET password_reset_sent_at = {sent}
+         WHERE email = {email} AND (password_reset_sent_at IS NULL OR password_reset_sent_at <= {cutoff})
+         RETURNING id, email, password_digest"
+    )
+    .select_one_as()
+    .await
+}
+
 /// Always the same answer: whether the address exists is not for a
 /// stranger to learn. One email per 10 minutes per user (claim by UPDATE).
 /// An unverified user gets one too: with open sign-up anyone can register
@@ -557,24 +575,11 @@ async fn password_reset_edit(cx: Ctx, p: Params) -> Response {
 async fn password_reset_create(cx: Ctx, p: Params) -> Response {
     guard!(rate_limited(&cx, &cx.state.email_limit, "/identity/password_reset/new", "Too many password reset requests. Try again later."));
     let email = control::normalize_email(&p.s("email"));
-    let claimed = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let Some(u) = control::find_user_by_email(x, &email)? else { return Ok(None) };
-                let cutoff = crate::time::quoted_date_micros(crate::time::now_micros() - 600_000_000);
-                let n = x.execute(
-                    "UPDATE users SET password_reset_sent_at = ?1 WHERE id = ?2 AND (password_reset_sent_at IS NULL OR password_reset_sent_at <= ?3)",
-                    params![now_db(), u.id, cutoff],
-                )?;
-                Ok((n == 1).then_some(u))
-            })
-        })
-        .await;
+    let claimed = claim_password_reset(&email).await;
     match claimed {
-        Ok(Some(u)) => {
-            let sid = signed_token(&cx, "password_reset", u.id, &reset_bind(&u.password_digest, &u.email), 20 * 60);
-            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::password_reset(&cx.state.config.pages_url(), &u.email, &sid)).await;
+        Ok(Some((id, email, digest))) => {
+            let sid = signed_token(&cx, "password_reset", id, &reset_bind(&digest, &email), 20 * 60);
+            mailer::deliver_later(cx.state.mailer.as_ref(), mailer::password_reset(&cx.state.config.pages_url(), &email, &sid)).await;
         }
         Ok(None) => {}
         Err(e) => return internal(e),
@@ -626,22 +631,19 @@ async fn password_reset_update(cx: Ctx, p: Params) -> Response {
 // Invitations
 
 async fn invitation_show(cx: Ctx, Path(token): Path<String>) -> Response {
-    let t = token.clone();
-    let found = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let Some(inv) = control::find_invitation_by_token(x, &t)? else { return Ok(None) };
-                let (account, inviter): (String, String) =
-                    x.query_row("SELECT a.name, u.name FROM accounts a, users u WHERE a.id = ? AND u.id = ?", params![inv.account_id, inv.inviter_id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                Ok(Some((inv, account, inviter)))
-            })
-        })
-        .await;
+    let digest = control::digest(&token);
+    let now = now_db();
+    let found = db::query!(
+        "SELECT i.id, i.account_id, i.inviter_id, i.email, i.role, a.name, u.name
+         FROM invitations i JOIN accounts a ON a.id = i.account_id JOIN users u ON u.id = i.inviter_id
+         WHERE i.token_digest = {digest} AND i.accepted_at IS NULL AND i.expires_at > {now}"
+    )
+    .select_one_as::<(i64, i64, i64, String, String, String, String)>()
+    .await;
     let (inv, account, inviter) = match found {
-        Ok(Some(f)) => f,
+        Ok(Some((id, account_id, inviter_id, email, role, account, inviter))) => {
+            (control::Invitation { id, account_id, inviter_id, email, role }, account, inviter)
+        }
         Ok(None) => return cx.redirect(Redirect::to("/sign_in").alert("That invitation has expired or was already used.")),
         Err(e) => return internal(e),
     };
@@ -1002,17 +1004,14 @@ async fn application_create(cx: Ctx, p: Params) -> Response {
         .db(move |c| {
             c.tx(|tx| {
                 let app = control::insert_application(tx, account, name.trim(), &slug, &prefix, repo.as_deref(), &branch)?;
-                let (env, token) = control::create_environment(tx, app, &env_name)?;
-                Ok((app, env, token))
+                let (env, token, slug) = control::create_environment_with_slug(tx, app, &env_name)?;
+                Ok((app, env, token, slug))
             })
         })
         .await;
     match created {
-        Ok((app, env, token)) => {
-            let slug = cx.state.db(move |c| c.with(|x| x.query_row("SELECT slug FROM environments WHERE id = ?", [env], |r| r.get::<_, String>(0)))).await;
-            if let Ok(slug) = slug {
-                ensure_tenant(&cx.state, &slug);
-            }
+        Ok((app, env, token, slug)) => {
+            ensure_tenant(&cx.state, slug).await;
             cx.redirect(Redirect::to(format!("/apps/{app}")).notice("Application created").with("new_token", json!({"environment_id": env, "token": token})))
         }
         Err(e) => match model_errors(e) {
@@ -1023,9 +1022,16 @@ async fn application_create(cx: Ctx, p: Params) -> Response {
 }
 
 /// Environment's after_create_commit: the tenant file exists from the start.
-fn ensure_tenant(state: &WebState, slug: &str) {
-    if let Err(e) = state.tenants.ensure(slug) {
-        tracing::error!(tenant = slug, error = %e, "could not create the telemetry file");
+async fn ensure_tenant(state: &WebState, slug: String) {
+    let tenants = state.tenants.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tenants.ensure(&slug) {
+            tracing::error!(tenant = slug, error = %e, "could not create the telemetry file");
+        }
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::error!(%error, "telemetry provisioning task failed");
     }
 }
 
@@ -1171,12 +1177,9 @@ async fn environment_create(cx: Ctx, Path(app): Path<i64>, p: Params) -> Respons
     guard!(provisioning(&cx));
     guard!(find_app(account, app).await);
     let name = p.s("name");
-    match cx.state.db(move |c| c.tx(|tx| control::create_environment(tx, app, &name))).await {
-        Ok((env, token)) => {
-            let slug = cx.state.db(move |c| c.with(|x| x.query_row("SELECT slug FROM environments WHERE id = ?", [env], |r| r.get::<_, String>(0)))).await;
-            if let Ok(slug) = slug {
-                ensure_tenant(&cx.state, &slug);
-            }
+    match cx.state.db(move |c| c.tx(|tx| control::create_environment_with_slug(tx, app, &name))).await {
+        Ok((env, token, slug)) => {
+            ensure_tenant(&cx.state, slug).await;
             cx.redirect(
                 Redirect::to(format!("/apps/{app}"))
                     .notice("Environment created. Copy the token now; it is shown once.")
@@ -1353,9 +1356,9 @@ async fn environment_destroy(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Resp
 
 async fn environment_rotate_token(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    guard!(find_env(account, app, id).await);
-    match cx.state.db(move |c| c.with(|x| control::rotate_token(x, id))).await {
-        Ok(token) => cx.redirect(
+    match control::rotate_token(account, app, id).await {
+        Ok(None) => not_found(),
+        Ok(Some(token)) => cx.redirect(
             Redirect::to(format!("/apps/{app}"))
                 .notice("Token rotated. Update RAILWATCH_TOKEN in the app.")
                 .with("new_token", json!({"environment_id": id, "token": token})),
@@ -1465,18 +1468,18 @@ async fn profile_show(cx: Ctx) -> Response {
     let user = cx.current.user.as_ref().expect("authenticated");
     let uid = user.id;
     let pinned = cx.current.is_proxied().then(|| cx.current.account.as_ref().map(|a| a.id).unwrap_or(0));
-    let tokens = guard!(profile_tokens(uid, pinned).await.map_err(internal));
-    let targets = guard!(token_targets(uid, pinned).await.map_err(internal));
-    let blocking: Vec<_> =
-        guard!(sole_owned_accounts(uid, pinned).await.map_err(internal)).into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
-    cx.render(
-        "settings/profiles/show",
-        json!({"mcp_token": cx.flash_value("generated_api_token"), "api_tokens": tokens, "token_targets": targets,
-               "token_scopes": ["api", "mcp", "read", "write", "security"], "weekly_digest": user.weekly_digest,
-               "mcp_url": format!("{}/mcp", cx.state.config.pages_url()), "deletion": {"blocking_accounts": blocking}}),
-        None,
-    )
-    .await
+    let (tokens, targets, accounts) =
+        guard!(tokio::try_join!(profile_tokens(uid, pinned), token_targets(uid, pinned), sole_owned_accounts(uid, pinned)).map_err(internal));
+    let blocking = accounts.into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
+    let mut props = json!({"mcp_token": cx.flash_value("generated_api_token"),
+                           "token_scopes": ["api", "mcp", "read", "write", "security"], "weekly_digest": user.weekly_digest,
+                           "mcp_url": format!("{}/mcp", cx.state.config.pages_url())});
+    // Move the already-rendered lists into the page without re-serializing
+    // every application target for users with many accounts.
+    props["api_tokens"] = Value::Array(tokens);
+    props["token_targets"] = Value::Array(targets);
+    props["deletion"]["blocking_accounts"] = Value::Array(blocking);
+    cx.render("settings/profiles/show", props, None).await
 }
 
 async fn profile_update(cx: Ctx, p: Params) -> Response {
@@ -1503,6 +1506,16 @@ async fn profile_update(cx: Ctx, p: Params) -> Response {
         Ok(_) => cx.redirect(Redirect::to("/settings/profile").notice("Your profile has been updated")),
         Err(e) => internal(e),
     }
+}
+
+/// An api_tokens row a request may replace or revoke, with ?3 the trusted
+/// proxy's account (NULL for a native sign-in: any of the user's tokens):
+/// through the proxy, only tokens restricted to that account or an
+/// application in it, never one for the user's other accounts.
+macro_rules! token_in_bound {
+    () => {
+        "(?3 IS NULL OR account_id = ?3 OR application_id IN (SELECT id FROM applications WHERE account_id = ?3))"
+    };
 }
 
 async fn profile_generate_token(cx: Ctx, p: Params) -> Response {
@@ -1579,9 +1592,11 @@ async fn profile_generate_token(cx: Ctx, p: Params) -> Response {
                 }
                 if let Some(rid) = replace {
                     let mine: bool = tx
-                        .query_row(&format!("SELECT 1 FROM api_tokens WHERE id = ?1 AND user_id = ?2 AND {TOKEN_IN_BOUND}"), params![rid, uid, pinned], |_| {
-                            Ok(true)
-                        })
+                        .query_row(
+                            concat!("SELECT 1 FROM api_tokens WHERE id = ?1 AND user_id = ?2 AND ", token_in_bound!()),
+                            params![rid, uid, pinned],
+                            |_| Ok(true),
+                        )
                         .optional()?
                         .unwrap_or(false);
                     if !mine {
@@ -1622,19 +1637,14 @@ async fn profile_generate_token(cx: Ctx, p: Params) -> Response {
     }
 }
 
-/// An api_tokens row a request may replace or revoke, with ?3 the trusted
-/// proxy's account (NULL for a native sign-in: any of the user's tokens):
-/// through the proxy, only tokens restricted to that account or an
-/// application in it, never one for the user's other accounts.
-const TOKEN_IN_BOUND: &str = "(?3 IS NULL OR account_id = ?3 OR application_id IN (SELECT id FROM applications WHERE account_id = ?3))";
-
 async fn profile_revoke_token(cx: Ctx, p: Params) -> Response {
     guard!(authenticate(&cx));
     let uid = cx.user_id();
     let Some(id) = p.i64("token_id") else { return not_found() };
     let pinned = cx.current.is_proxied().then(|| cx.current.account.as_ref().map(|a| a.id).unwrap_or(0));
-    let sql = format!("UPDATE api_tokens SET revoked_at = ?4, updated_at = ?4 WHERE id = ?1 AND user_id = ?2 AND {TOKEN_IN_BOUND}");
-    match cx.state.db(move |c| c.with(|x| x.execute(&sql, params![id, uid, pinned, now_db()]))).await {
+    let writer = guard!(db::connection("control_writes").map_err(internal));
+    let sql = concat!("UPDATE api_tokens SET revoked_at = ?4, updated_at = ?4 WHERE id = ?1 AND user_id = ?2 AND ", token_in_bound!());
+    match writer.query(sql).bind(id).bind(uid).bind(pinned).bind(now_db()).update().await {
         Ok(0) => not_found(),
         Ok(_) => cx.redirect(Redirect::to("/settings/profile").notice("API token revoked.")),
         Err(e) => internal(e),
@@ -1964,6 +1974,40 @@ async fn invitation_resend(cx: Ctx, Path(id): Path<i64>) -> Response {
 mod tests {
     use super::*;
     use crate::control::{Control, create_account, create_environment, insert_application, insert_user, test_password};
+
+    #[tokio::test]
+    async fn settings_writes_claim_one_reset_and_rotate_only_the_owned_environment() {
+        let dir = std::env::temp_dir().join(format!("rw-settings-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Control::open(&dir.join("control.sqlite3")).unwrap();
+        let email = "ada@example.test";
+        let (user, account, app, (env, token, slug)) = c
+            .tx(|tx| {
+                let user = insert_user(tx, "Ada", email, &test_password(), true)?;
+                let account = create_account(tx, "Store", user)?;
+                let app = insert_application(tx, account, "Site", "site", "SITE", None, "main")?;
+                Ok((user, account, app, control::create_environment_with_slug(tx, app, "production")?))
+            })
+            .unwrap();
+        c.application()
+            .scope(async || {
+                assert!(claim_password_reset("missing@example.test").await.unwrap().is_none());
+                let (one, two) = tokio::try_join!(claim_password_reset(email), claim_password_reset(email)).unwrap();
+                let claims: Vec<_> = [one, two].into_iter().flatten().collect();
+                assert_eq!(claims.len(), 1);
+                assert_eq!(claims[0].0, user);
+                assert_eq!(claims[0].1, email);
+                assert!(control::rotate_token(account + 1, app, env).await.unwrap().is_none());
+                assert!(control::rotate_token(account, app + 1, env).await.unwrap().is_none());
+                assert_eq!(c.authenticate(&token).unwrap().unwrap().slug, slug);
+                let rotated = control::rotate_token(account, app, env).await.unwrap().unwrap();
+                assert!(c.authenticate(&token).unwrap().is_none());
+                assert_eq!(c.authenticate(&rotated).unwrap().unwrap().id, env);
+            })
+            .await;
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn settings_batch_targets_and_scope_environment_details() {

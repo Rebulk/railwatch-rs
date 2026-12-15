@@ -12,6 +12,8 @@ python3 -I bench/perf/framework.py --work-dir /dev/shm --check-upgrade \
   /tmp/before/railwatch target/release/railwatch > /tmp/framework.json
 python3 -I bench/perf/storage.py --work-dir /dev/shm --rounds 3 --size-mib 64 \
   /tmp/before/railwatch target/release/railwatch > /tmp/storage.json
+python3 -IB bench/perf/settings.py --work-dir /dev/shm --rounds 6 --samples 200 \
+  /tmp/before/railwatch target/release/railwatch > /tmp/settings.json
 RAILWATCH_BENCH_SCANS=1 cargo test --locked -p railwatch-server --lib detector_selection -- --nocapture
 ```
 
@@ -30,6 +32,12 @@ RAILWATCH_BENCH_SCANS=1 cargo test --locked -p railwatch-server --lib detector_s
   binary restores the other binary's backup. The test verifies SQLite
   integrity and a payload digest and measures peak RSS for each process.
   Timings exclude a real provider's network latency.
+- The settings benchmark measures signed-in Inertia reads for profiles,
+  integrations and environment edits across 24 accounts, 384 applications
+  and 768 environments. It validates the visible records on every response
+  and checks that an unrelated account stays out of the results. To isolate
+  the settings changes, use the release build from PR #155 as the baseline.
+  Timings exclude setup, warm-up and response validation.
 - The detector test compares the original per-environment scan and one
   statement across 1,000 environments. It checks identical results before
   reporting timings. The dashboard regression test
