@@ -9,12 +9,13 @@
 use axum::extract::Path;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use laravel::db;
 use laravel::routing::Router;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use super::controllers::{guard, internal, not_found, require_account, require_admin};
-use super::inertia::{Ctx, Redirect, t_json_opt};
+use super::inertia::{Ctx, NavigationApplication, Redirect, navigation_applications, t_json_opt};
 use super::params::Params;
 use crate::alerts::integration::{self, Integration, SettingsCipher};
 use crate::alerts::rules;
@@ -96,19 +97,58 @@ fn integration_props(i: &Integration, admin: bool) -> Value {
     })
 }
 
-fn alert_rules_props(x: &Connection, account: i64) -> rusqlite::Result<Vec<Value>> {
-    x.prepare(
-        "SELECT r.id, r.event, ap.name, r.application_id, i.name, r.integration_id, r.filters FROM alert_rules r
-         JOIN applications ap ON ap.id = r.application_id JOIN integrations i ON i.id = r.integration_id
-         WHERE ap.account_id = ? ORDER BY r.id",
-    )?
-    .query_map([account], |r| {
-        let filters: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(json!({}));
-        Ok(json!({"id": r.get::<_, i64>(0)?, "event": r.get::<_, String>(1)?, "application": r.get::<_, String>(2)?,
-                  "application_id": r.get::<_, i64>(3)?, "integration": r.get::<_, String>(4)?, "integration_id": r.get::<_, i64>(5)?,
-                  "filters": filters}))
-    })?
-    .collect()
+async fn alert_rules_props(account: i64) -> laravel::Result<Vec<Value>> {
+    #[derive(db::FromRow)]
+    struct AlertRule {
+        id: i64,
+        event: String,
+        application: String,
+        application_id: i64,
+        integration: String,
+        integration_id: i64,
+        filters: String,
+    }
+
+    let rules = db::query!(
+        "SELECT r.id, r.event, ap.name AS application, r.application_id, i.name AS integration, r.integration_id, r.filters
+         FROM alert_rules r JOIN applications ap ON ap.id = r.application_id
+         JOIN integrations i ON i.id = r.integration_id AND i.account_id = ap.account_id
+         WHERE ap.account_id = {account} ORDER BY r.id"
+    )
+    .select_as::<AlertRule>()
+    .await?;
+    Ok(rules
+        .into_iter()
+        .map(|r| {
+            let filters: Value = serde_json::from_str(&r.filters).unwrap_or_else(|_| json!({}));
+            json!({
+                "id": r.id, "event": r.event, "application": r.application, "application_id": r.application_id,
+                "integration": r.integration, "integration_id": r.integration_id, "filters": filters,
+            })
+        })
+        .collect())
+}
+
+/// The sidebar's ordered application tree also supplies both selectors.
+/// Keep an empty list for applications that have no environments yet.
+async fn index_props(account: i64, integrations: Vec<Value>) -> laravel::Result<(Value, Vec<NavigationApplication>)> {
+    let alert_rules = alert_rules_props(account).await?;
+    let apps = navigation_applications(account, false).await?;
+    let mut environment_options = Map::new();
+    let mut application_options = Vec::with_capacity(apps.len());
+    for app in &apps {
+        application_options.push(json!({"id": app.id, "name": app.name}));
+        let envs = app.environments.iter().map(|e| json!({"id": e.id, "name": e.name})).collect();
+        environment_options.insert(app.id.to_string(), Value::Array(envs));
+    }
+    let props = json!({
+        "integrations": integrations, "alert_rules": alert_rules,
+        "application_options": application_options, "environment_options": environment_options,
+        "issue_kinds": ISSUE_KINDS, "priorities": PRIORITIES,
+        "events": rules::EVENTS, "kinds": integration::KINDS,
+        "linear_oauth_enabled": false,
+    });
+    Ok((props, apps))
 }
 
 async fn index(cx: Ctx) -> Response {
@@ -116,38 +156,23 @@ async fn index(cx: Ctx) -> Response {
     let user = cx.user_id();
     let cipher = cipher(&cx);
     let current = cx.current.clone();
-    let data = cx
+    // Keep the role check and the decrypted destination projection under
+    // the same control lock. A concurrent demotion must not split them.
+    let integrations = cx
         .state
         .db(move |c| {
             c.with(|x| {
                 let admin = matches!(current.effective_role(crate::control::membership_role(x, account, user)?).as_deref(), Some("owner" | "admin"));
-                let integrations: Vec<Value> = integration::for_account(x, Some(&cipher), account)?.iter().map(|i| integration_props(i, admin)).collect();
-                let alert_rules = alert_rules_props(x, account)?;
-                let apps: Vec<(i64, String)> = x
-                    .prepare("SELECT id, name FROM applications WHERE account_id = ? ORDER BY name, id")?
-                    .query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let mut environment_options = Map::new();
-                for (id, _) in &apps {
-                    let envs: Vec<Value> = x
-                        .prepare("SELECT id, name FROM environments WHERE application_id = ? ORDER BY name, id")?
-                        .query_map([id], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?})))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    environment_options.insert(id.to_string(), Value::Array(envs));
-                }
-                let application_options: Vec<Value> = apps.iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
-                Ok(json!({
-                    "integrations": integrations, "alert_rules": alert_rules,
-                    "application_options": application_options, "environment_options": environment_options,
-                    "issue_kinds": ISSUE_KINDS, "priorities": PRIORITIES,
-                    "events": rules::EVENTS, "kinds": integration::KINDS,
-                    "linear_oauth_enabled": false,
-                }))
+                Ok(integration::for_account(x, Some(&cipher), account)?.iter().map(|i| integration_props(i, admin)).collect())
             })
         })
         .await;
-    match data {
-        Ok(props) => cx.render("settings/integrations/index", props, None).await,
+    let integrations = match integrations {
+        Ok(rows) => rows,
+        Err(e) => return internal(e),
+    };
+    match index_props(account, integrations).await {
+        Ok((props, apps)) => cx.render_with_navigation("settings/integrations/index", props, None, Some(apps)).await,
         Err(e) => internal(e),
     }
 }
@@ -428,6 +453,79 @@ async fn rule_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn integration_selectors_and_rules_share_two_account_scoped_reads() {
+        use crate::control::{Control, create_environment, insert_account, insert_application};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = std::env::temp_dir().join(format!("rw-integrations-{}", crate::control::base58(12)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = Control::open(&dir.join("control.sqlite3")).unwrap();
+        let (account, shop, archive, dev, prod, rule_id, second_id, integration_id) = control
+            .tx(|x| {
+                let account = insert_account(x, "Acme", "acme", 30)?;
+                let other = insert_account(x, "Other", "other", 30)?;
+                let shop = insert_application(x, account, "Shop", "shop", "SHOP", None, "main")?;
+                let archive = insert_application(x, account, "Archive", "archive", "OLD", None, "main")?;
+                let outside = insert_application(x, other, "Else", "else", "ELSE", None, "main")?;
+                let (prod, _) = create_environment(x, shop, "production")?;
+                let (dev, _) = create_environment(x, shop, "dev")?;
+                create_environment(x, outside, "private")?;
+                let cipher = SettingsCipher::new(b"test");
+                let integration_id = integration::insert(x, &cipher, account, "email", "Ops", &Map::new())?;
+                let foreign = integration::insert(x, &cipher, other, "email", "Other team", &Map::new())?;
+                let filters = Map::from_iter([("environment_ids".into(), json!([dev]))]);
+                let rule_id = insert_rule(x, shop, integration_id, "new_issue", &filters)?;
+                insert_rule(x, outside, foreign, "new_issue", &Map::new())?;
+                // Imported rows can associate an application with a destination
+                // from another account. Neither direction may expose its name.
+                insert_rule(x, shop, foreign, "new_issue", &Map::new())?;
+                insert_rule(x, outside, integration_id, "new_issue", &Map::new())?;
+                let second_id = insert_rule(x, archive, integration_id, "regressed_issue", &Map::new())?;
+                x.execute("UPDATE alert_rules SET filters = 'legacy' WHERE id = ?", [second_id])?;
+                Ok((account, shop, archive, dev, prod, rule_id, second_id, integration_id))
+            })
+            .unwrap();
+        let (props, apps) = control
+            .application()
+            .scope(async || {
+                let reads = Arc::new(AtomicUsize::new(0));
+                let seen = reads.clone();
+                db::listen(move |query| {
+                    if query.read {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                let page = index_props(account, Vec::new()).await.unwrap();
+                assert_eq!(reads.load(Ordering::Relaxed), 2, "one rule query and one application/environment query");
+                page
+            })
+            .await;
+        assert_eq!(apps.iter().map(|app| app.id).collect::<Vec<_>>(), [archive, shop]);
+        assert_eq!(props["application_options"], json!([{"id": archive, "name": "Archive"}, {"id": shop, "name": "Shop"}]));
+        assert_eq!(
+            props["environment_options"],
+            json!({
+                (archive.to_string()): [],
+                (shop.to_string()): [{"id": dev, "name": "dev"}, {"id": prod, "name": "production"}],
+            })
+        );
+        assert_eq!(
+            props["alert_rules"],
+            json!([{
+                "id": rule_id, "event": "new_issue", "application": "Shop", "application_id": shop,
+                "integration": "Ops", "integration_id": integration_id, "filters": {"environment_ids": [dev]},
+            }, {
+                "id": second_id, "event": "regressed_issue", "application": "Archive", "application_id": archive,
+                "integration": "Ops", "integration_id": integration_id, "filters": {},
+            }])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rule_filters_drop_unknown_values_instead_of_widening_the_rule() {

@@ -122,7 +122,7 @@ pub(crate) fn require_account(cx: &Ctx) -> Result<i64, Response> {
 }
 
 #[laravel::model::model]
-struct Membership {
+pub(super) struct Membership {
     id: i64,
     account_id: i64,
     user_id: i64,
@@ -130,7 +130,7 @@ struct Membership {
 }
 
 impl Membership {
-    async fn role_for(account: i64, user: i64) -> laravel::Result<Option<String>> {
+    pub(super) async fn role_for(account: i64, user: i64) -> laravel::Result<Option<String>> {
         Ok(Self::query().filter(Self::account_id.eq(account) & Self::user_id.eq(user)).first().await?.map(|m| m.role))
     }
 }
@@ -412,7 +412,7 @@ async fn user_destroy(cx: Ctx, p: Params) -> Response {
     guard!(refuse_proxied(&cx));
     let user = cx.current.user.clone().expect("authenticated");
     let uid = user.id;
-    let blocking = match cx.state.db(move |c| c.with(|x| sole_owned_accounts(x, uid))).await {
+    let blocking = match sole_owned_accounts(uid, None).await {
         Ok(b) => b,
         Err(e) => return internal(e),
     };
@@ -452,13 +452,14 @@ async fn user_destroy(cx: Ctx, p: Params) -> Response {
     }
 }
 
-fn sole_owned_accounts(x: &rusqlite::Connection, user_id: i64) -> rusqlite::Result<Vec<(i64, String)>> {
-    x.prepare(
-        "SELECT a.id, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id AND m.user_id = ?1 AND m.role = 'owner'
-         WHERE NOT EXISTS (SELECT 1 FROM memberships o WHERE o.account_id = a.id AND o.role = 'owner' AND o.user_id != ?1)",
-    )?
-    .query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-    .collect()
+async fn sole_owned_accounts(user: i64, pinned: Option<i64>) -> laravel::Result<Vec<(i64, String)>> {
+    db::query!(
+        "SELECT a.id, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id AND m.user_id = {user} AND m.role = 'owner'
+         WHERE ({pinned} IS NULL OR a.id = {pinned})
+           AND NOT EXISTS (SELECT 1 FROM memberships o WHERE o.account_id = a.id AND o.role = 'owner' AND o.user_id != {user})"
+    )
+    .select_as()
+    .await
 }
 
 fn to_sentence(items: &[String]) -> String {
@@ -839,19 +840,15 @@ async fn account_destroy(cx: Ctx, Path(id): Path<i64>, p: Params) -> Response {
     // Only an owner deletes an account, and a proxy never signs for one.
     guard!(refuse_proxied(&cx));
     let user = cx.user_id();
-    let found = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let role = control::membership_role(x, id, user)?;
-                let name: Option<String> = x.query_row("SELECT name FROM accounts WHERE id = ?", [id], |r| r.get(0)).optional()?;
-                Ok((role, name))
-            })
-        })
-        .await;
+    let found = db::query!(
+        "SELECT m.role, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id
+         WHERE a.id = {id} AND m.user_id = {user}"
+    )
+    .select_one_as::<(String, String)>()
+    .await;
     let (role, name) = match found {
-        Ok((Some(role), Some(name))) => (role, name),
-        Ok(_) => return not_found(),
+        Ok(Some(row)) => row,
+        Ok(None) => return not_found(),
         Err(e) => return internal(e),
     };
     if role != "owner" {
@@ -881,8 +878,12 @@ async fn account_destroy(cx: Ctx, Path(id): Path<i64>, p: Params) -> Response {
         Err(e) => return internal(e),
     };
     destroy_tenants(&cx.state, slugs).await;
-    let next = cx.state.db(move |c| c.with(|x| super::session::find_account(x, user, None))).await.ok().flatten();
-    cx.outgoing.set_account(next.as_ref().map(|a| a.id));
+    let next = db::query!("SELECT a.id FROM accounts a JOIN memberships m ON m.account_id = a.id WHERE m.user_id = {user} ORDER BY a.id LIMIT 1")
+        .scalar::<i64>()
+        .await
+        .ok()
+        .flatten();
+    cx.outgoing.set_account(next);
     cx.redirect(Redirect::to(if next.is_some() { "/dashboard" } else { "/accounts/new" }).notice(format!("{name} and its telemetry are being deleted")))
 }
 
@@ -1201,43 +1202,57 @@ async fn find_env(account: i64, app: i64, id: i64) -> Result<(String, bool), Res
     .ok_or_else(not_found)
 }
 
+#[derive(db::FromRow)]
+struct EnvironmentSettings {
+    id: i64,
+    name: String,
+    slug: String,
+    token_prefix: String,
+    paused_at: Option<String>,
+    expected_servers: String,
+    kamal_config: String,
+    crash_free_threshold: Option<f64>,
+    application_name: String,
+}
+
+async fn environment_settings(account: i64, app: i64, id: i64) -> laravel::Result<Option<EnvironmentSettings>> {
+    db::query!(
+        "SELECT e.id, e.name, e.slug, e.token_prefix, e.paused_at, e.expected_servers, e.kamal_config,
+                e.crash_free_threshold, a.name AS application_name
+         FROM environments e JOIN applications a ON a.id = e.application_id
+         WHERE a.account_id = {account} AND a.id = {app} AND e.id = {id}"
+    )
+    .select_one_as()
+    .await
+}
+
 async fn environment_edit(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_account(&cx));
-    let a = guard!(find_app(account, app).await);
-    let (slug, _) = guard!(find_env(account, app, id).await);
-    let env = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.query_row(
-                    "SELECT id, name, slug, token_prefix, paused_at, expected_servers, kamal_config, crash_free_threshold FROM environments WHERE id = ?",
-                    [id],
-                    |r| {
-                        let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null);
-                        Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "slug": r.get::<_, String>(2)?,
-                                  "token_prefix": r.get::<_, String>(3)?, "paused_at": t_json_opt(r.get(4)?),
-                                  "expected_servers": parse(r.get(5)?), "kamal_config": parse(r.get(6)?),
-                                  "crash_free_threshold": r.get::<_, Option<f64>>(7)?, "application_id": app}))
-                    },
-                )
-            })
-        })
-        .await;
-    let env = match env {
-        Ok(e) => e,
-        Err(e) => return internal(e),
+    let e = match environment_settings(account, app, id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return not_found(),
+        Err(err) => return internal(err),
     };
+    let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+    let env = json!({"id": e.id, "name": e.name, "slug": e.slug, "token_prefix": e.token_prefix,
+                     "paused_at": t_json_opt(e.paused_at), "expected_servers": parse(&e.expected_servers),
+                     "kamal_config": parse(&e.kamal_config), "crash_free_threshold": e.crash_free_threshold, "application_id": app});
     let expected: Vec<String> = env["expected_servers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    let silent = silent_servers(&cx.state, &slug, &expected);
-    cx.render("environments/edit", json!({"application": {"id": a.id, "name": a.name}, "environment": env, "silent_servers": silent}), None).await
+    let silent = if expected.is_empty() {
+        Vec::new()
+    } else {
+        let state = cx.state.clone();
+        match tokio::task::spawn_blocking(move || silent_servers(&state, &e.slug, &expected)).await {
+            Ok(servers) => servers,
+            Err(err) => return internal(err),
+        }
+    };
+    cx.render("environments/edit", json!({"application": {"id": app, "name": e.application_name}, "environment": env, "silent_servers": silent}), None).await
 }
 
 /// Environment#silent_servers: expected servers with no health sample or
 /// execution in the last 10 minutes.
 fn silent_servers(state: &WebState, slug: &str, expected: &[String]) -> Vec<String> {
-    if expected.is_empty() {
-        return vec![];
-    }
     let since = crate::time::quoted_date_micros(crate::time::now_micros() - 600_000_000);
     let seen = || -> rusqlite::Result<std::collections::HashSet<String>> {
         if state.tenants.layout(slug).is_none() {
@@ -1379,69 +1394,81 @@ async fn appearance(cx: Ctx) -> Response {
 
 const EXPIRY_CHOICES: [&str; 5] = ["0", "7", "30", "90", "365"];
 
+/// The caller supplies the proxy account when the request is bound to one.
+/// Keep that restriction in SQL, including on the account names.
+async fn profile_tokens(uid: i64, pinned: Option<i64>) -> laravel::Result<Vec<Value>> {
+    #[derive(db::FromRow)]
+    struct Token {
+        id: i64,
+        name: String,
+        scopes: String,
+        expires_at: Option<String>,
+        last_used_at: Option<String>,
+        revoked_at: Option<String>,
+        created_at: String,
+        app: Option<String>,
+        app_account: Option<String>,
+        account: Option<String>,
+    }
+    let rows = db::query!(
+        "SELECT t.id, t.name, t.scopes, t.expires_at, t.last_used_at, t.revoked_at, t.created_at,
+                ap.name AS app, apa.name AS app_account, a.name AS account
+         FROM api_tokens t LEFT JOIN applications ap ON ap.id = t.application_id
+         LEFT JOIN accounts apa ON apa.id = ap.account_id LEFT JOIN accounts a ON a.id = t.account_id
+         WHERE t.user_id = {uid} AND ({pinned} IS NULL OR t.account_id = {pinned} OR ap.account_id = {pinned})
+         ORDER BY t.created_at DESC"
+    )
+    .select_as::<Token>()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|t| {
+            let restriction = match (t.app, t.app_account, t.account) {
+                (Some(app), Some(acct), _) => format!("Application: {acct} / {app}"),
+                (_, _, Some(acct)) => format!("Account: {acct}"),
+                _ => "All my accounts and applications".to_string(),
+            };
+            json!({"id": t.id, "name": t.name, "scopes": serde_json::from_str::<Value>(&t.scopes).unwrap_or(Value::Null),
+               "restriction": restriction, "expires_at": t_json_opt(t.expires_at), "last_used_at": t_json_opt(t.last_used_at),
+               "revoked_at": t_json_opt(t.revoked_at), "created_at": t_json(&t.created_at)})
+        })
+        .collect())
+}
+
+/// One ordered read includes accounts without applications.
+async fn token_targets(uid: i64, pinned: Option<i64>) -> laravel::Result<Vec<Value>> {
+    let rows = db::query!(
+        "SELECT a.id, a.name, ap.id AS app_id, ap.name AS app_name
+         FROM accounts a JOIN memberships m ON m.account_id = a.id
+         LEFT JOIN applications ap ON ap.account_id = a.id
+         WHERE m.user_id = {uid} AND ({pinned} IS NULL OR a.id = {pinned})
+         ORDER BY a.name, a.id, ap.name, ap.id"
+    )
+    .select_as::<(i64, String, Option<i64>, Option<String>)>()
+    .await?;
+    let mut targets = if pinned.is_some() { vec![] } else { vec![json!({"value": "", "label": "All my accounts and applications"})] };
+    let mut previous = None;
+    for (id, name, app_id, app_name) in rows {
+        if previous != Some(id) {
+            targets.push(json!({"value": format!("account:{id}"), "label": format!("Account: {name}")}));
+            previous = Some(id);
+        }
+        if let (Some(aid), Some(aname)) = (app_id, app_name) {
+            targets.push(json!({"value": format!("application:{aid}"), "label": format!("Application: {name} / {aname}")}));
+        }
+    }
+    Ok(targets)
+}
+
 async fn profile_show(cx: Ctx) -> Response {
     guard!(authenticate(&cx));
-    let user = cx.current.user.clone().expect("authenticated");
+    let user = cx.current.user.as_ref().expect("authenticated");
     let uid = user.id;
-    // Through the trusted proxy, tokens can name the proxy's account only.
     let pinned = cx.current.is_proxied().then(|| cx.current.account.as_ref().map(|a| a.id).unwrap_or(0));
-    let data = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                let tokens: Vec<Value> = x
-                    .prepare(
-                        "SELECT t.id, t.name, t.scopes, t.expires_at, t.last_used_at, t.revoked_at, t.created_at,
-                                ap.name, apa.name, a.name
-                         FROM api_tokens t LEFT JOIN applications ap ON ap.id = t.application_id LEFT JOIN accounts apa ON apa.id = ap.account_id
-                         LEFT JOIN accounts a ON a.id = t.account_id
-                         WHERE t.user_id = ?1 AND (?2 IS NULL OR t.account_id = ?2 OR ap.account_id = ?2)
-                         ORDER BY t.created_at DESC",
-                    )?
-                    .query_map(params![uid, pinned], |r| {
-                        let restriction = match (r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?, r.get::<_, Option<String>>(9)?) {
-                            (Some(app), Some(acct), _) => format!("Application: {acct} / {app}"),
-                            (_, _, Some(acct)) => format!("Account: {acct}"),
-                            _ => "All my accounts and applications".to_string(),
-                        };
-                        Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
-                                  "scopes": serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap_or(Value::Null),
-                                  "restriction": restriction, "expires_at": t_json_opt(r.get(3)?), "last_used_at": t_json_opt(r.get(4)?),
-                                  "revoked_at": t_json_opt(r.get(5)?), "created_at": t_json(&r.get::<_, String>(6)?)}))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut targets = if pinned.is_some() { vec![] } else { vec![json!({"value": "", "label": "All my accounts and applications"})] };
-                let accounts: Vec<(i64, String)> = x
-                    .prepare(
-                        "SELECT a.id, a.name FROM accounts a JOIN memberships m ON m.account_id = a.id WHERE m.user_id = ?1 AND (?2 IS NULL OR a.id = ?2) ORDER BY a.name",
-                    )?
-                    .query_map(params![uid, pinned], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                for (id, name) in &accounts {
-                    targets.push(json!({"value": format!("account:{id}"), "label": format!("Account: {name}")}));
-                    let apps: Vec<(i64, String)> = x
-                        .prepare("SELECT id, name FROM applications WHERE account_id = ? ORDER BY name")?
-                        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    for (aid, aname) in apps {
-                        targets.push(json!({"value": format!("application:{aid}"), "label": format!("Application: {name} / {aname}")}));
-                    }
-                }
-                // Through the proxy, nothing of the user's other accounts is
-                // shown: its tokens above, and its names here.
-                let blocking: Vec<Value> = sole_owned_accounts(x, uid)?
-                    .into_iter()
-                    .filter(|(id, _)| pinned.is_none_or(|p| p == *id))
-                    .map(|(id, name)| json!({"id": id, "name": name}))
-                    .collect();
-                Ok((tokens, targets, blocking))
-            })
-        })
-        .await;
-    let (tokens, targets, blocking) = match data {
-        Ok(d) => d,
-        Err(e) => return internal(e),
-    };
+    let tokens = guard!(profile_tokens(uid, pinned).await.map_err(internal));
+    let targets = guard!(token_targets(uid, pinned).await.map_err(internal));
+    let blocking: Vec<_> =
+        guard!(sole_owned_accounts(uid, pinned).await.map_err(internal)).into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
     cx.render(
         "settings/profiles/show",
         json!({"mcp_token": cx.flash_value("generated_api_token"), "api_tokens": tokens, "token_targets": targets,
@@ -1463,17 +1490,15 @@ async fn profile_update(cx: Ctx, p: Params) -> Response {
     if !errors.is_empty() {
         return cx.redirect(Redirect::to("/settings/profile").errors(errors));
     }
-    let r = cx
-        .state
-        .db(move |c| {
-            c.with(|x| {
-                x.execute(
-                    "UPDATE users SET name = ?, editor = ?, editor_root = ?, weekly_digest = ?, updated_at = ? WHERE id = ?",
-                    params![name, editor, root, digest, now_db(), user.id],
-                )
-            })
-        })
-        .await;
+    let uid = user.id;
+    let now = now_db();
+    let writer = guard!(db::connection("control_writes").map_err(internal));
+    let r = db::query!(
+        writer,
+        "UPDATE users SET name = {name}, editor = {editor}, editor_root = {root}, weekly_digest = {digest}, updated_at = {now} WHERE id = {uid}"
+    )
+    .update()
+    .await;
     match r {
         Ok(_) => cx.redirect(Redirect::to("/settings/profile").notice("Your profile has been updated")),
         Err(e) => internal(e),
@@ -1939,6 +1964,51 @@ async fn invitation_resend(cx: Ctx, Path(id): Path<i64>) -> Response {
 mod tests {
     use super::*;
     use crate::control::{Control, create_account, create_environment, insert_application, insert_user, test_password};
+
+    #[tokio::test]
+    async fn settings_batch_targets_and_scope_environment_details() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("rw-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Control::open(&dir.join("control.sqlite3")).unwrap();
+        let (user, empty, account, app, other, env) = c
+            .tx(|tx| {
+                let user = insert_user(tx, "Ada", "ada@example.test", &test_password(), true)?;
+                let empty = create_account(tx, "Acme", user)?;
+                let account = create_account(tx, "Acme", user)?;
+                let app = insert_application(tx, account, "Store", "store", "STR", None, "main")?;
+                let other = insert_application(tx, account, "Website", "website", "WEB", None, "main")?;
+                let (env, _) = create_environment(tx, app, "production")?;
+                Ok((user, empty, account, app, other, env))
+            })
+            .unwrap();
+        c.application()
+            .scope(async || {
+                let reads = Arc::new(AtomicUsize::new(0));
+                let seen = reads.clone();
+                laravel::db::listen(move |query| {
+                    if query.read {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                let targets = token_targets(user, None).await.unwrap();
+                assert_eq!(reads.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    targets.iter().map(|v| v["value"].as_str().unwrap()).collect::<Vec<_>>(),
+                    ["".to_owned(), format!("account:{empty}"), format!("account:{account}"), format!("application:{app}"), format!("application:{other}")]
+                );
+                assert_eq!(token_targets(user, Some(account)).await.unwrap(), targets[2..]);
+                assert!(token_targets(user + 1, Some(account)).await.unwrap().is_empty());
+                assert_eq!(sole_owned_accounts(user, Some(empty)).await.unwrap(), [(empty, "Acme".to_owned())]);
+                assert!(environment_settings(empty, app, env).await.unwrap().is_none());
+                assert!(environment_settings(account, other, env).await.unwrap().is_none());
+                let row = environment_settings(account, app, env).await.unwrap().unwrap();
+                assert_eq!((row.name.as_str(), row.application_name.as_str()), ("production", "Store"));
+            })
+            .await;
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn dashboard_counts_and_lists_only_open_issues_of_the_account() {

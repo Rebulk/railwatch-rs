@@ -90,14 +90,7 @@ async fn index(cx: Ctx, Path((app, env)): Path<(i64, i64)>, p: Params) -> Respon
     // figures always show all four.
     let window = if p.s("window") == "7d" { "7d" } else { "24h" };
     let base = cx.state.config.pages_url();
-    let user = cx.user_id();
-    let account = cx.account_id();
-    let admin = cx
-        .state
-        .db(move |c| c.with(|x| crate::control::membership_role(x, account, user)))
-        .await
-        .map(|r| matches!(cx.current.effective_role(r).as_deref(), Some("owner" | "admin")))
-        .unwrap_or(false);
+    let admin = super::alerts::viewer_is_admin(&cx).await;
     let props = match cx.state.db(move |c| c.with(|x| props(x, env, now, window, &base, admin))).await {
         Ok(v) => v,
         Err(e) => return internal(e),
