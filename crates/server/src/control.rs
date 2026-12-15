@@ -722,6 +722,13 @@ pub fn insert_environment(tx: &Connection, application_id: i64, name: &str, slug
 /// Environment#assign_slug + #assign_token for a new environment of an
 /// application: returns (id, plaintext token).
 pub fn create_environment(tx: &Connection, application_id: i64, name: &str) -> ModelResult<(i64, String)> {
+    let (id, token, _) = create_environment_with_slug(tx, application_id, name)?;
+    Ok((id, token))
+}
+
+/// The web app provisions telemetry after commit using the exact slug
+/// chosen in this transaction, without another trip to the control DB.
+pub(crate) fn create_environment_with_slug(tx: &Connection, application_id: i64, name: &str) -> ModelResult<(i64, String, String)> {
     let (account_slug, app_slug): (String, String) =
         tx.query_row("SELECT a.slug, ap.slug FROM applications ap JOIN accounts a ON a.id = ap.account_id WHERE ap.id = ?", [application_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -729,17 +736,25 @@ pub fn create_environment(tx: &Connection, application_id: i64, name: &str) -> M
     let slug = free_slug(tx, &format!("{account_slug}-{app_slug}-{name}"))?;
     let token = new_token();
     let id = insert_environment(tx, application_id, name, &slug, &digest(&token), &token[..12])?;
-    Ok((id, token))
+    Ok((id, token, slug))
 }
 
-/// Environment#rotate_token!
-pub fn rotate_token(tx: &Connection, environment_id: i64) -> rusqlite::Result<String> {
+/// Rotate only while the environment still belongs to this application and account.
+pub async fn rotate_token(account: i64, app: i64, id: i64) -> laravel::Result<Option<String>> {
+    use laravel::db;
+    let writer = db::connection("control_writes")?;
     let token = new_token();
-    tx.execute(
-        "UPDATE environments SET token_digest = ?, token_prefix = ?, updated_at = ? WHERE id = ?",
-        params![digest(&token), &token[..12], now_db(), environment_id],
-    )?;
-    Ok(token)
+    let hash = digest(&token);
+    let prefix = &token[..12];
+    let now = now_db();
+    let changed = db::query!(
+        writer,
+        "UPDATE environments SET token_digest = {hash}, token_prefix = {prefix}, updated_at = {now}
+         WHERE id = {id} AND application_id = {app} AND EXISTS (SELECT 1 FROM applications WHERE id = {app} AND account_id = {account})"
+    )
+    .update()
+    .await?;
+    Ok((changed == 1).then_some(token))
 }
 
 /// Mint or rotate an environment's dedicated Sentry envelope DSN key (`rws_...`).
@@ -929,8 +944,11 @@ pub fn find_user_by_email(c: &Connection, email: &str) -> rusqlite::Result<Optio
 /// and the account's address can change between them. A write by id alone
 /// then verified an address nobody had proved: a link for an address you
 /// own, replayed while you change the account to someone else's.
-pub fn mark_email_verified(c: &Connection, id: i64, email: &str) -> rusqlite::Result<bool> {
-    Ok(c.execute("UPDATE users SET verified = 1, updated_at = ?1 WHERE id = ?2 AND email = ?3", params![now_db(), id, email])? == 1)
+pub async fn mark_email_verified(id: i64, email: &str) -> laravel::Result<bool> {
+    use laravel::db;
+    let writer = db::connection("control_writes")?;
+    let now = now_db();
+    Ok(db::query!(writer, "UPDATE users SET verified = 1, updated_at = {now} WHERE id = {id} AND email = {email}").update().await? == 1)
 }
 
 /// User.authenticate_by(email:, password:)
@@ -1285,8 +1303,8 @@ mod tests {
 
     /// A verification link proves one address. If the account's address
     /// changed after the link was checked, the row must not become verified.
-    #[test]
-    fn verifying_an_email_only_marks_the_address_the_link_proved() {
+    #[tokio::test]
+    async fn verifying_an_email_only_marks_the_address_the_link_proved() {
         let dir = std::env::temp_dir().join(format!("rw-control-verify-bind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1297,12 +1315,12 @@ mod tests {
         // The link was checked against mine@example.com; then the account's
         // address changed before the write.
         c.with(|x| x.execute("UPDATE users SET email = 'theirs@example.com', verified = 0 WHERE id = ?", [id])).unwrap();
-        assert!(!c.with(|x| mark_email_verified(x, id, "mine@example.com")).unwrap(), "the address the link proved is gone");
+        assert!(!c.application().scope(async || mark_email_verified(id, "mine@example.com").await).await.unwrap(), "the address the link proved is gone");
         assert!(!verified(&c), "theirs@example.com was never proved");
 
         // The same link while the address is still the one it proved.
         c.with(|x| x.execute("UPDATE users SET email = 'mine@example.com' WHERE id = ?", [id])).unwrap();
-        assert!(c.with(|x| mark_email_verified(x, id, "mine@example.com")).unwrap());
+        assert!(c.application().scope(async || mark_email_verified(id, "mine@example.com").await).await.unwrap());
         assert!(verified(&c));
         let _ = std::fs::remove_dir_all(&dir);
     }
