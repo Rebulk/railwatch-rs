@@ -45,6 +45,7 @@ export interface Monitor {
   keyword: string | null
   timeout_seconds: number
   interval_seconds: number
+  retry_failures: boolean
   enabled: boolean
   public: boolean
   public_name: string | null
@@ -181,6 +182,7 @@ function MonitorCard({
         </div>
         <div className="text-muted-foreground truncate font-mono text-xs">
           {m.method} {m.url} · every {m.interval_seconds} s
+          {m.retry_failures ? " · retries twice" : ""}
           {m.expected_status ? ` · expects ${m.expected_status}` : ""}
           {m.keyword ? ` · contains “${m.keyword}”` : ""}
         </div>
@@ -446,6 +448,15 @@ function MonitorForm({
           <div className="flex flex-wrap items-center gap-4 md:col-span-6">
             {/* Unchecked checkboxes are not sent: these say "off" first,
                 and a checked box after them wins. */}
+            <input type="hidden" name="retry_failures" value="0" />
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox
+                name="retry_failures"
+                value="1"
+                defaultChecked={p?.retry_failures}
+              />
+              Retry failed checks twice, 5 seconds apart
+            </label>
             <input type="hidden" name="public" value="0" />
             <input type="hidden" name="public_url" value="0" />
             <label className="flex items-center gap-2 text-sm">

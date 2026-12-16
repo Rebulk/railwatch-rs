@@ -54,7 +54,7 @@ pub fn props(c: &rusqlite::Connection, env: i64, now: i64, window: &str, base_ur
         urls.insert(m.id, m.url.clone());
         monitors.push(json!({
             "id": m.id, "name": m.name, "url": uptime::shown_url(&m.url, admin), "method": m.method, "expected_status": m.expected_status, "keyword": m.keyword,
-            "timeout_seconds": m.timeout_seconds, "interval_seconds": m.interval_seconds, "enabled": m.enabled,
+            "timeout_seconds": m.timeout_seconds, "interval_seconds": m.interval_seconds, "retry_failures": m.retry_failures, "enabled": m.enabled,
             "public": m.public, "public_name": m.public_name, "public_url": m.public_url,
             "status": m.status, "status_since": t(uptime::status_since(c, &m)?),
             "last_checked_at": t(m.last_checked_at), "last_status_code": m.last_status_code, "last_latency_ms": m.last_latency_ms, "last_error": m.last_error.as_deref().map(|e| uptime::shown_text(e, &m.url, admin)),
@@ -120,6 +120,7 @@ fn input(p: &Params) -> MonitorInput {
         // An unparsable number fails validation rather than taking the default.
         timeout_seconds: int("timeout_seconds", d.timeout_seconds).unwrap_or(-1),
         interval_seconds: int("interval_seconds", d.interval_seconds).unwrap_or(-1),
+        retry_failures: p.bool("retry_failures").unwrap_or(false),
         enabled: p.bool("enabled").unwrap_or(true),
         public: p.bool("public").unwrap_or(false),
         public_name: p.presence("public_name"),
@@ -165,6 +166,7 @@ async fn update(cx: Ctx, Path((app, env, id)): Path<(i64, i64, i64)>, p: Params)
         keyword: existing.keyword,
         timeout_seconds: existing.timeout_seconds,
         interval_seconds: existing.interval_seconds,
+        retry_failures: existing.retry_failures,
         enabled: existing.enabled,
         public: existing.public,
         public_name: existing.public_name,
@@ -174,7 +176,7 @@ async fn update(cx: Ctx, Path((app, env, id)): Path<(i64, i64, i64)>, p: Params)
     macro_rules! take {
         ($($f:ident),*) => { $( if p.has(stringify!($f)) { m.$f = given.$f.clone(); } )* };
     }
-    take!(name, url, method, expected_status, keyword, timeout_seconds, interval_seconds, enabled, public, public_name, public_url);
+    take!(name, url, method, expected_status, keyword, timeout_seconds, interval_seconds, retry_failures, enabled, public, public_name, public_url);
     let errors = uptime::validate(&m, probe::Policy::from_env());
     if !errors.is_empty() {
         return cx.redirect(Redirect::to(back).errors(errors));

@@ -45,6 +45,7 @@ function monitor(over: Partial<Monitor> = {}): Monitor {
     keyword: null,
     timeout_seconds: 10,
     interval_seconds: 60,
+    retry_failures: false,
     enabled: true,
     public: false,
     public_name: null,
@@ -115,6 +116,7 @@ describe("Uptime page", () => {
         window="24h"
       />,
     )
+    expect(screen.getByRole("checkbox", { name: /Retry failed checks/ })).not.toBeChecked()
     expect(screen.getByText("Add a monitor")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "http://x/status/acme" })).toBeInTheDocument()
     // The hidden "off" precedes the checkbox so a checked box wins.

@@ -30,6 +30,7 @@ impl Mcp<'_> {
                 v.insert("name".into(), json!(m.name));
                 v.insert("url".into(), json!(uptime::shown_url(&m.url, admin)));
                 v.insert("status".into(), json!(m.status));
+                v.insert("retry_failures".into(), json!(m.retry_failures));
                 if let Some(s) = uptime::status_since(c, &m)? {
                     v.insert("since".into(), t(s));
                 }

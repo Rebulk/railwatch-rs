@@ -120,6 +120,41 @@ impl Turns {
     }
 }
 
+/// A delayed attempt must not keep checking a paused or replaced target.
+fn current(db: &rusqlite::Connection, id: i64, version: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM uptime_monitors m JOIN environments e ON m.environment_id=e.id
+         WHERE m.id=?1 AND m.updated_at=?2 AND m.enabled=1 AND e.paused_at IS NULL)",
+        (id, version),
+        |row| row.get(0),
+    )
+}
+
+// Hold the same running slot for the whole check. Only the final attempt
+// contributes latency and uptime. Never retry a policy refusal.
+async fn check<A: Future<Output = probe::Outcome>, W: Future<Output = bool>>(
+    id: i64,
+    retry: bool,
+    mut attempt: impl FnMut() -> A,
+    mut wait_and_revalidate: impl FnMut() -> W,
+) -> Option<probe::Outcome> {
+    let mut result = attempt().await;
+    if retry {
+        for n in 1..=uptime::RETRIES {
+            let Some(cause) = result.failure else { break };
+            if cause == probe::Failure::Blocked {
+                break;
+            }
+            tracing::info!(monitor = id, attempt = n, cause = cause.as_str(), status = result.status_code, "uptime: retrying failed probe");
+            if !wait_and_revalidate().await {
+                return None;
+            }
+            result = attempt().await;
+        }
+    }
+    Some(result)
+}
+
 /// Per-server state retained across Laravel ticks. Each tick starts only
 /// the probes that fit in the global limit, preserving the round-robin order.
 pub(super) struct Probes {
@@ -181,10 +216,36 @@ impl Probes {
             turns.started(id, accounts.get(&id).copied().unwrap_or(0));
             running.lock().unwrap().insert(id);
             let (c, req, run) = (control.clone(), m.request(), running.clone());
+            let retry = m.retry_failures;
+            let version = m.updated_at.clone();
             laravel::task::spawn(async move {
                 let at = time::now_micros();
-                let outcome = probe::check(&req, policy).await;
-                let recorded = laravel::task::spawn_blocking(move || uptime::record(&c.conn(), id, at, &outcome)).await;
+                let outcome = check(
+                    id,
+                    retry,
+                    || probe::check(&req, policy),
+                    || async {
+                        tokio::time::sleep(Duration::from_secs(uptime::RETRY_DELAY_SECS as u64)).await;
+                        let (db, version) = (c.clone(), version.clone());
+                        match laravel::task::spawn_blocking(move || current(&db.conn(), id, &version)).await {
+                            Ok(Ok(active)) => active,
+                            error => {
+                                tracing::error!(monitor = id, ?error, "uptime: could not revalidate monitor");
+                                false
+                            }
+                        }
+                    },
+                )
+                .await;
+                let recorded = laravel::task::spawn_blocking(move || {
+                    let Some(outcome) = outcome else { return Ok(None) };
+                    let db = c.conn();
+                    if !current(&db, id, &version)? {
+                        return Ok(None);
+                    }
+                    uptime::record(&db, id, at, &outcome)
+                })
+                .await;
                 match recorded {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => tracing::error!(monitor = id, error = %e, "uptime: could not record a check"),
@@ -202,6 +263,36 @@ impl Probes {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_the_final_attempt_counts_and_stale_retries_stop() {
+        use probe::Failure::{Blocked, Status, Timeout};
+        for (retry, attempts, enabled, expected) in [
+            (false, vec![Some(Timeout)], true, Some(Some(Timeout))),
+            (true, vec![None], true, Some(None)),
+            (true, vec![Some(Timeout), None], true, Some(None)),
+            (true, vec![Some(Timeout), Some(Status), None], true, Some(None)),
+            (true, vec![Some(Status), Some(Timeout), Some(Status)], true, Some(Some(Status))),
+            (true, vec![Some(Blocked)], true, Some(Some(Blocked))),
+            (true, vec![Some(Timeout)], false, None),
+        ] {
+            let mut outcomes = attempts.into_iter();
+            let mut waits = 0;
+            let result = check(
+                1,
+                retry,
+                || std::future::ready(probe::Outcome { failure: outcomes.next().expect("unexpected attempt"), latency_ms: 1, detail: None, status_code: None }),
+                || {
+                    waits += 1;
+                    std::future::ready(enabled)
+                },
+            )
+            .await;
+            assert_eq!(result.map(|o| o.failure), expected);
+            assert_eq!(outcomes.len(), 0);
+            assert!(waits <= 2);
+        }
+    }
+
     fn monitor(id: i64, interval: i64, last: Option<i64>) -> uptime::Monitor {
         uptime::Monitor {
             id,
@@ -213,6 +304,8 @@ mod tests {
             keyword: None,
             timeout_seconds: 10,
             interval_seconds: interval,
+            updated_at: String::new(),
+            retry_failures: false,
             enabled: true,
             public: false,
             public_name: None,

@@ -21,7 +21,8 @@ or no longer answering correctly (DNS, TLS, the proxy, a 502).
    | method | GET | or HEAD |
    | expected status | any 2xx or 3xx | or one exact status |
    | body contains | none | the response body must contain this text (GET only; the first 1 MiB is read) |
-   | timeout | 10 s | 1 to 30 s, and shorter than the interval |
+   | timeout | 10 s | per attempt, 1 to 30 s, and shorter than the interval |
+   | retry failed checks | off | up to two retries, waiting 5 s before each |
    | every | 60 s | 30 s to 1 hour |
 
    An environment can have up to 20 monitors. Members see the page but
@@ -33,7 +34,17 @@ The first check runs within a few seconds of saving.
 
 ## How checks work
 
-- Each check is one request from this server, with the user agent
+- By default a check makes one request. With **Retry failed checks** on,
+  a failed attempt waits five seconds and tries again, up to three attempts
+  total. The first success ends the check. A blocked address ends it immediately.
+  Each attempt repeats DNS and address validation. Three timeouts plus the two
+  waits must fit inside one interval (for example, 10 s timeouts need more
+  than 40 s between checks).
+- Only the final attempt contributes a result and latency to the dashboard.
+  The timestamp is the first attempt's start time. The server logs intermediate
+  failures. Enabling retries can mask brief interruptions and delay alerts.
+  Two consecutive failed checks still open an incident.
+- Requests come from this server with the user agent
   `Railwatch-Uptime/<version> (+<source URL>)`, so the app's logs and
   firewalls can recognise it.
 - **Redirects are not followed.** A 3xx is an answer, and it passes unless

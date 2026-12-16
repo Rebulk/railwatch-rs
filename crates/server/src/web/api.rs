@@ -1484,7 +1484,7 @@ impl Api<'_> {
                 out.push(crate::obj! {
                     "id" => m.id, "name" => m.name.clone(), "url" => js(crate::uptime::shown_url(&m.url, admin).as_deref()), "method" => m.method.clone(),
                     "expected_status" => db::ji(m.expected_status), "keyword" => js(m.keyword.as_deref()),
-                    "interval_seconds" => m.interval_seconds, "timeout_seconds" => m.timeout_seconds,
+                    "interval_seconds" => m.interval_seconds, "retry_failures" => m.retry_failures, "timeout_seconds" => m.timeout_seconds,
                     "enabled" => m.enabled, "public" => m.public, "status" => m.status.clone(),
                     "status_since" => t(crate::uptime::status_since(c, &m)?),
                     "last_checked_at" => t(m.last_checked_at), "last_status_code" => db::ji(m.last_status_code),
