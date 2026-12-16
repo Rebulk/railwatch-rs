@@ -40,6 +40,8 @@ pub const MAX_INTERVAL_SECS: i64 = 3600;
 pub const DEFAULT_INTERVAL_SECS: i64 = 60;
 pub const DEFAULT_TIMEOUT_SECS: i64 = 10;
 pub const MAX_TIMEOUT_SECS: i64 = 30;
+pub const RETRIES: i64 = 2;
+pub const RETRY_DELAY_SECS: i64 = 5;
 /// Consecutive failed checks before a monitor is down.
 pub const FAILURES_TO_DOWN: i64 = 2;
 /// Raw checks are kept this many whole UTC days before today.
@@ -86,6 +88,7 @@ pub struct MonitorInput {
     pub keyword: Option<String>,
     pub timeout_seconds: i64,
     pub interval_seconds: i64,
+    pub retry_failures: bool,
     pub enabled: bool,
     pub public: bool,
     pub public_name: Option<String>,
@@ -102,6 +105,7 @@ impl Default for MonitorInput {
             keyword: None,
             timeout_seconds: DEFAULT_TIMEOUT_SECS,
             interval_seconds: DEFAULT_INTERVAL_SECS,
+            retry_failures: false,
             enabled: true,
             public: false,
             public_name: None,
@@ -145,6 +149,8 @@ pub fn validate(m: &MonitorInput, policy: probe::Policy) -> Vec<(String, String)
         err("timeout_seconds", format!("must be between 1 and {MAX_TIMEOUT_SECS} seconds"));
     } else if m.timeout_seconds >= m.interval_seconds {
         err("timeout_seconds", "must be shorter than the interval".into());
+    } else if m.retry_failures && (1 + RETRIES) * m.timeout_seconds + RETRIES * RETRY_DELAY_SECS >= m.interval_seconds {
+        err("timeout_seconds", "three attempts and two 5-second waits must fit within the interval".into());
     }
     if m.public_name.as_ref().is_some_and(|n| n.chars().count() > MAX_NAME_CHARS) {
         err("public_name", format!("is too long (maximum is {MAX_NAME_CHARS} characters)"));
@@ -155,6 +161,7 @@ pub fn validate(m: &MonitorInput, policy: probe::Policy) -> Vec<(String, String)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     pub id: i64,
+    pub updated_at: String,
     pub environment_id: i64,
     pub name: String,
     pub url: String,
@@ -163,6 +170,7 @@ pub struct Monitor {
     pub keyword: Option<String>,
     pub timeout_seconds: i64,
     pub interval_seconds: i64,
+    pub retry_failures: bool,
     pub enabled: bool,
     pub public: bool,
     pub public_name: Option<String>,
@@ -217,7 +225,7 @@ impl Monitor {
 }
 
 const MONITOR_COLUMNS: &str = "id, environment_id, name, url, method, expected_status, keyword, timeout_seconds, interval_seconds, enabled, public, \
-     public_name, public_url, status, failures, failing_since, last_checked_at, last_status_code, last_latency_ms, last_error";
+     public_name, public_url, status, failures, failing_since, last_checked_at, last_status_code, last_latency_ms, last_error, retry_failures, updated_at";
 
 fn monitor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Monitor> {
     Ok(Monitor {
@@ -241,6 +249,8 @@ fn monitor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Monitor> {
         last_status_code: r.get(17)?,
         last_latency_ms: r.get(18)?,
         last_error: r.get(19)?,
+        retry_failures: r.get(20)?,
+        updated_at: r.get(21)?,
     })
 }
 
@@ -286,8 +296,8 @@ pub fn insert(c: &Connection, environment_id: i64, m: &MonitorInput) -> rusqlite
     let now = crate::control::now_db();
     c.execute(
         "INSERT INTO uptime_monitors (environment_id, name, url, method, expected_status, keyword, timeout_seconds, interval_seconds, enabled,
-           public, public_name, public_url, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?9 THEN 'pending' ELSE 'paused' END, ?13, ?13)",
+           public, public_name, public_url, status, created_at, updated_at, retry_failures)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CASE WHEN ?9 THEN 'pending' ELSE 'paused' END, ?13, ?13, ?14)",
         params![
             environment_id,
             m.name.trim(),
@@ -301,7 +311,8 @@ pub fn insert(c: &Connection, environment_id: i64, m: &MonitorInput) -> rusqlite
             m.public,
             m.public_name.as_deref().map(str::trim),
             m.public_url,
-            now
+            now,
+            m.retry_failures
         ],
     )?;
     Ok(Ok(c.last_insert_rowid()))
@@ -318,7 +329,7 @@ pub fn update(c: &Connection, id: i64, m: &MonitorInput, now_micros: i64) -> rus
     }
     c.execute(
         "UPDATE uptime_monitors SET name = ?2, url = ?3, method = ?4, expected_status = ?5, keyword = ?6, timeout_seconds = ?7,
-           interval_seconds = ?8, enabled = ?9, public = ?10, public_name = ?11, public_url = ?12, updated_at = ?13 WHERE id = ?1",
+           interval_seconds = ?8, enabled = ?9, public = ?10, public_name = ?11, public_url = ?12, updated_at = ?13, retry_failures = ?14 WHERE id = ?1",
         params![
             id,
             m.name.trim(),
@@ -332,7 +343,8 @@ pub fn update(c: &Connection, id: i64, m: &MonitorInput, now_micros: i64) -> rus
             m.public,
             m.public_name.as_deref().map(str::trim),
             m.public_url,
-            crate::control::now_db()
+            crate::control::now_db(),
+            m.retry_failures
         ],
     )?;
     if was_enabled && !m.enabled {

@@ -48,6 +48,7 @@
 //!     (`rws_...`) for `POST /api/{project_id}/envelope/`, separate from the
 //!     native ingest token (`rw_...`) so browser-visible DSN keys never grant
 //!     deploy, Kamal, or source-map write access.
+//! 11. `uptime_retries`: existing monitors keep single-attempt checks.
 
 pub mod issues;
 
@@ -75,7 +76,12 @@ pub const MIGRATIONS: &[(&str, Step)] = &[
     ("20261121000001_session_token", session_token),
     ("20261121000010_security_watcher", security_watcher),
     ("20261206000001_environment_sentry_token", environment_sentry_token),
+    ("20261216000001_uptime_retries", uptime_retries),
 ];
+
+fn uptime_retries(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE uptime_monitors ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0")
+}
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<Vec<&'static str>> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS railwatch_migrations (version TEXT PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL)")?;
@@ -467,7 +473,8 @@ mod tests {
                     "20261119000010_retired_environment_slugs",
                     "20261121000001_session_token",
                     "20261121000010_security_watcher",
-                    "20261206000001_environment_sentry_token"
+                    "20261206000001_environment_sentry_token",
+                    "20261216000001_uptime_retries"
                 ]
             );
             let ceiling: Option<String> = c.query_row("SELECT role_ceiling FROM api_tokens LIMIT 1", [], |r| r.get(0)).optional().unwrap().flatten();

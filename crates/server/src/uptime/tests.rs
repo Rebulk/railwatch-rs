@@ -207,6 +207,8 @@ fn the_interval_minimum_and_other_limits_are_enforced() {
     let errs = |m: MonitorInput| validate(&m, Policy::default()).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
     assert_eq!(errs(MonitorInput { interval_seconds: 29, ..input("a") }), ["interval_seconds"]);
     assert!(errs(MonitorInput { interval_seconds: 30, timeout_seconds: 10, ..input("a") }).is_empty(), "30 s is allowed");
+    assert_eq!(errs(MonitorInput { interval_seconds: 40, retry_failures: true, ..input("a") }), ["timeout_seconds"]);
+    assert!(errs(MonitorInput { retry_failures: true, ..input("a") }).is_empty());
     assert_eq!(errs(MonitorInput { interval_seconds: 3601, ..input("a") }), ["interval_seconds"]);
     assert_eq!(errs(MonitorInput { interval_seconds: 30, timeout_seconds: 30, ..input("a") }), ["timeout_seconds"]);
     assert_eq!(errs(MonitorInput { method: "POST".into(), ..input("a") }), ["method"]);

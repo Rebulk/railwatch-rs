@@ -168,12 +168,13 @@ async fn uptime_over_http() {
     let r = post(
         owner_cookie,
         owner_xsrf,
-        serde_json::json!({"name": "Shop API", "url": "https://api.example.com/up", "interval_seconds": "30", "timeout_seconds": "5"}),
+        serde_json::json!({"name": "Shop API", "url": "https://api.example.com/up", "interval_seconds": "30", "timeout_seconds": "5", "retry_failures": "1"}),
     )
     .await
     .unwrap();
     assert_eq!(r.status(), 302);
     let added = control.with(|x| uptime::monitors(x, env)).unwrap().into_iter().find(|m| m.name == "Shop API").expect("added");
+    assert!(added.retry_failures);
     assert_eq!((added.interval_seconds, added.timeout_seconds, added.status.as_str()), (30, 5, "pending"));
 
     // ----- MCP and /api/v1 ----------------------------------------------------
