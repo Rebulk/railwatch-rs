@@ -9,7 +9,7 @@ publish = false
 license = "FSL-1.1-ALv2"
 
 [workspace.dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["inertia", "database-sqlite"] }
+laravel-rust = { version = "0.3", default-features = false, features = ["inertia", "database-sqlite"] }
 
 [profile.release]
 lto = "thin"
