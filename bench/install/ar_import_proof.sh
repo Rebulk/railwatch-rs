@@ -31,9 +31,9 @@ mkdir -p "$W/telemetry"
 
 echo "== import without keys"
 RAILWATCH_DATA_DIR=$W/nokeys "$BIN" import-rails --primary "$W/production.sqlite3" --telemetry-dir "$W/telemetry" | grep -E 'integrations|UNREADABLE|secrets'
-echo "== import with --ar-primary-key/--ar-key-derivation-salt"
-RAILWATCH_DATA_DIR=$W/data "$BIN" import-rails --primary "$W/production.sqlite3" --telemetry-dir "$W/telemetry" \
-  --ar-primary-key "$key" --ar-key-derivation-salt "$salt" | grep -E 'integrations|UNREADABLE|secrets'
+echo "== import with Rails keys"
+ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY="$key" ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT="$salt" \
+RAILWATCH_DATA_DIR=$W/data "$BIN" import-rails --primary "$W/production.sqlite3" --telemetry-dir "$W/telemetry" | grep -E 'integrations|UNREADABLE|secrets'
 echo "== the Rust app's view of each integration vs Rails' Integration#settings"
 RAILWATCH_DATA_DIR=$W/data "$BIN" integrations --show-secrets > "$W/actual.jsonl"
 python3 -I - "$W/expected.json" "$W/actual.jsonl" <<'EOF'

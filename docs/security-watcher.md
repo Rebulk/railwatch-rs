@@ -129,11 +129,10 @@ the monitored application's job: it can act on the webhook.
 
 ## Own traffic
 
-Requests and events from `allow_cidrs`, `allow_user_refs` or
-`allow_ua_prefixes` are counted as suppressed and never raised. There is
-one exception. A request allowlisted **only** by its user agent still
-counts toward `secrets_probe`, because a user agent is whatever the sender
-writes and our tools never ask for `/.env`.
+Requests and events matching `allow_cidrs` or `allow_user_refs` count as
+suppressed. Only security events also honor `allow_ua_prefixes`. All
+request detectors evaluate requests that match just a user-agent prefix
+because the sender controls that header.
 
 ## Hosting providers
 

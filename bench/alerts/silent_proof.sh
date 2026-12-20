@@ -6,8 +6,8 @@
 #
 # 1. A private CA and a 127.0.0.1 server certificate (openssl).
 # 2. receiver.py on https://127.0.0.1:8797 verifies X-Railwatch-Signature.
-# 3. `railwatch setup --alert-webhook https://127.0.0.1:8797/hook
-#    --alert-webhook-secret ...` on a fresh data dir: the documented path.
+# 3. `railwatch setup --alert-webhook https://127.0.0.1:8797/hook`
+#    with `RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET` on a fresh data dir: the documented path.
 #    mode=ca:      RAILWATCH_ALLOW_PRIVATE_ALERT_TARGETS=1 + RAILWATCH_ALERT_CA_FILE
 #                  (TLS verified against the private CA).
 #    mode=private: the same; there is no way to reach a loopback receiver
@@ -45,8 +45,8 @@ pids+=($!)
 
 export RAILWATCH_DATA_DIR=$W/data RAILWATCH_BIND=127.0.0.1:$PORT RAILWATCH_URL=http://127.0.0.1:$PORT
 export RAILWATCH_ALLOW_PRIVATE_ALERT_TARGETS=1 RAILWATCH_ALERT_CA_FILE=$W/ca.pem RAILWATCH_SILENCE_SECONDS=30
-echo 'correct horse battery staple' | "$BIN" setup --email ops@example.com --password-stdin --app Shop --env production \
-  --alert-webhook "https://127.0.0.1:$RPORT/hook" --alert-webhook-secret "$SECRET" > setup.out
+echo 'correct horse battery staple' | RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET="$SECRET" "$BIN" setup --email ops@example.com --password-stdin --app Shop --env production \
+  --alert-webhook "https://127.0.0.1:$RPORT/hook" > setup.out
 TOKEN=$(sed -n 's/^  RAILWATCH_TOKEN=//p' setup.out)
 "$BIN" serve > serve.log 2>&1 &
 pids+=($!)

@@ -188,10 +188,6 @@ fn own_traffic(f: &mut Fx, minute: i64) {
         f.req(T0 + minute * MIN + i * S, OURS, "curl/8.4.0", "POST", "/api/mcp", 401, None, None);
         f.req(T0 + minute * MIN + i * S, OURS, "curl/8.4.0", "GET", &format!("/p{i}"), 404, None, None);
     }
-    // A CI checker known only by its user agent, from another address.
-    for i in 0..8 {
-        f.req(T0 + minute * MIN + i * S, "198.51.100.200", "shop-ci/2.1", "GET", "/admin", 403, None, None);
-    }
     f.event(T0 + minute * MIN, "security.signup", json!({"ip": OURS, "user_agent": "curl/8.4.0", "user_id": 7, "email_domain": "mailinator.com"}));
 }
 
@@ -287,6 +283,19 @@ fn replay_of_the_probe_opens_escalates_and_keeps_our_traffic_silent() {
         ]
     );
     eprintln!("replay timeline:\n  {}", log.join("\n  "));
+}
+
+#[test]
+fn ua_prefix_cannot_suppress_request_detectors() {
+    let mut f = Fx::new("ua-refusals");
+    for i in 0..20 {
+        f.req(T0 + i * S, ATTACKER, "shop-ci/2.1", "GET", &format!("/page{i}"), 403, None, None);
+    }
+    f.tick(&policy(&f), T0 + MIN);
+    let detectors: Vec<String> =
+        f.c.with(|x| x.prepare("SELECT detector FROM security_incident_signals ORDER BY detector")?.query_map([], |r| r.get(0))?.collect()).unwrap();
+    assert!(detectors.iter().any(|d| d == "auth_refusal_burst"));
+    assert!(detectors.iter().any(|d| d == "scanner_shape"));
 }
 
 #[test]

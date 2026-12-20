@@ -3,10 +3,9 @@
 //!
 //!   railwatch serve
 //!   railwatch setup [--email E --password-stdin --name N --account A --app APP --env ENV]
-//!                   [--alert-webhook URL [--alert-webhook-secret S] | --alert-slack URL | --alert-email ADDR]
+//!                   [--alert-webhook URL | --alert-email ADDR]
 //!   railwatch env list | create <slug> [--retention-days N] | import <slug> <token_digest> [--retention-days N]
 //!   railwatch import-rails --primary <production.sqlite3> --telemetry-dir <dir>
-//!                          [--ar-primary-key K]... [--ar-key-derivation-salt S]
 //!   railwatch split <slug>|--all       single tenant file -> per-day directory
 //!   railwatch export <slug> <out.sqlite3>   per-day directory -> one Rails file
 //!   railwatch backup                   one backup pass now (RAILWATCH_BACKUP_S3_*)
@@ -42,15 +41,16 @@ mod client;
 const USAGE: &str = "usage:
   railwatch serve
   railwatch setup [--email E] [--password-stdin] [--name NAME] [--account NAME] [--app NAME] [--env NAME]
-                  [--alert-webhook URL [--alert-webhook-secret S]] [--alert-slack URL] [--alert-email ADDR]
-                  (the secret and the Slack URL may instead come from RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET
+                  [--alert-webhook URL] [--alert-email ADDR]
+                  (the secret and the Slack URL come from RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET
                   and RAILWATCH_SETUP_ALERT_SLACK, kept off the command line)
   railwatch env list
   railwatch env create <slug> [--retention-days N]
   railwatch env import <slug> <token_digest> [--retention-days N]
   railwatch env sentry-token <slug>      mint or rotate a Sentry envelope DSN key for <slug>
   railwatch import-rails --primary <production.sqlite3> --telemetry-dir <dir>
-                         [--ar-primary-key K]... [--ar-key-derivation-salt S]
+                         (set ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY and ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT
+                          for encrypted settings, plus ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS for rotated keys)
   railwatch split <slug> | --all
   railwatch export <slug> <out.sqlite3>
   railwatch backup
@@ -481,8 +481,10 @@ fn prompt(label: &str, default: Option<&str>) -> String {
 }
 
 fn setup(rest: &[&str]) -> ExitCode {
-    let known =
-        ["--email", "--name", "--account", "--app", "--env", "--password-stdin", "--alert-webhook", "--alert-webhook-secret", "--alert-slack", "--alert-email"];
+    if let Err(e) = reject_secret_flags(rest) {
+        return fail(e);
+    }
+    let known = ["--email", "--name", "--account", "--app", "--env", "--password-stdin", "--alert-webhook", "--alert-email"];
     if rest.iter().any(|a| a.starts_with("--") && !known.contains(a)) {
         return usage();
     }
@@ -571,7 +573,10 @@ fn setup(rest: &[&str]) -> ExitCode {
     println!();
     if alerts.integrations.is_empty() {
         println!("No alert destination yet: nothing will tell you when the app goes down. Add one at");
-        println!("{}/settings/integrations, or rerun setup on a fresh data dir with --alert-webhook/--alert-slack/--alert-email.", cfg.pages_url());
+        println!(
+            "{}/settings/integrations, or rerun setup on a fresh data dir with --alert-webhook, RAILWATCH_SETUP_ALERT_SLACK or --alert-email.",
+            cfg.pages_url()
+        );
     } else {
         for (kind, name, _) in &alerts.integrations {
             println!("Alerts: {name} ({kind}) gets {}.", SETUP_ALERT_EVENTS.join(", "));
@@ -614,25 +619,20 @@ fn setup_alerts(rest: &[&str], cfg: &Config) -> Result<SetupAlerts, String> {
         out.push((kind, name.to_string(), settings));
         Ok(())
     };
-    // The secrets may come through the environment instead of argv, where
-    // `ps` and /proc/<pid>/cmdline show them to every local user
-    // (install.sh passes them so); /proc/<pid>/environ is the owner's only.
     let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let env_secret = from_env("RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET");
-    let env_slack = from_env("RAILWATCH_SETUP_ALERT_SLACK");
-    let secret = flag(rest, "--alert-webhook-secret").or(env_secret.as_deref());
+    let secret = from_env("RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET");
     if secret.is_some() && flag(rest, "--alert-webhook").is_none() {
-        return Err("--alert-webhook-secret needs --alert-webhook".into());
+        return Err("RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET needs --alert-webhook".into());
     }
     if let Some(url) = flag(rest, "--alert-webhook") {
         let mut pairs = vec![("url", url.to_string())];
         if let Some(s) = secret {
-            pairs.push(("secret", s.to_string()));
+            pairs.push(("secret", s));
         }
         add("webhook", "Webhook", pairs)?;
     }
-    if let Some(url) = flag(rest, "--alert-slack").or(env_slack.as_deref()) {
-        add("slack", "Slack", vec![("webhook_url", url.to_string())])?;
+    if let Some(url) = from_env("RAILWATCH_SETUP_ALERT_SLACK") {
+        add("slack", "Slack", vec![("webhook_url", url)])?;
     }
     if let Some(addr) = flag(rest, "--alert-email") {
         if !control::valid_email(addr) {
@@ -651,10 +651,13 @@ fn setup_alerts(rest: &[&str], cfg: &Config) -> Result<SetupAlerts, String> {
 // import-rails
 
 fn import_rails(rest: &[&str]) -> ExitCode {
+    if let Err(e) = reject_secret_flags(rest) {
+        return fail(e);
+    }
     let (Some(primary), Some(dir)) = (flag(rest, "--primary"), flag(rest, "--telemetry-dir")) else { return usage() };
     let cfg = config();
     std::fs::create_dir_all(&cfg.data_dir).ok();
-    let secrets = match import_secrets(rest, &cfg) {
+    let secrets = match import_secrets(&cfg) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
@@ -772,26 +775,34 @@ fn digest_dry_run(account: Option<i64>) -> ExitCode {
     }
 }
 
-/// Rails' Active Record encryption keys, from `--ar-primary-key` (repeat
-/// for rotated keys, oldest first) and `--ar-key-derivation-salt`, else the
-/// env vars railwatch-cloud reads (ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY,
-/// _KEY_DERIVATION_SALT, _PREVIOUS_KEYS). None: nothing given.
-fn import_secrets(rest: &[&str], cfg: &Config) -> Result<Option<railwatch_server::import_rails::Secrets>, String> {
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let mut keys: Vec<String> = rest.windows(2).filter(|w| w[0] == "--ar-primary-key").map(|w| w[1].to_string()).collect();
-    if keys.is_empty() {
-        keys.extend(env("ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS").into_iter().flat_map(|v| v.split(',').map(|k| k.trim().to_string()).collect::<Vec<_>>()));
-        keys.extend(env("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY"));
+fn reject_secret_flags(rest: &[&str]) -> Result<(), String> {
+    for (flag, var) in [
+        ("--alert-webhook-secret", "RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET"),
+        ("--alert-slack", "RAILWATCH_SETUP_ALERT_SLACK"),
+        ("--ar-primary-key", "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY (older keys in ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS, comma-separated)"),
+        ("--ar-key-derivation-salt", "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"),
+    ] {
+        if rest.iter().any(|arg| arg.split('=').next() == Some(flag)) {
+            return Err(format!("{flag} was removed because process arguments are visible to other users. Set {var} instead."));
+        }
     }
-    keys.retain(|k| !k.is_empty());
-    let salt = flag(rest, "--ar-key-derivation-salt").map(str::to_string).or_else(|| env("ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"));
+    Ok(())
+}
+
+/// Rails' Active Record encryption keys, oldest first.
+fn import_secrets(cfg: &Config) -> Result<Option<railwatch_server::import_rails::Secrets>, String> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let previous = env("ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS").unwrap_or_default();
+    let mut keys: Vec<String> = previous.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    keys.extend(env("ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY"));
+    let salt = env("ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT");
     match (keys.is_empty(), salt) {
         (true, None) => Ok(None),
         (false, Some(salt)) => Ok(Some(railwatch_server::import_rails::Secrets {
             rails: railwatch_server::active_record_encryption::Keys::derive(&keys, &salt),
             cipher: railwatch_server::alerts::integration::SettingsCipher::new(&cfg.secret()?),
         })),
-        _ => Err("Rails integration secrets need both a primary key (--ar-primary-key) and the key derivation salt (--ar-key-derivation-salt)".into()),
+        _ => Err("Rails integration secrets need both ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY and ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT".into()),
     }
 }
 
@@ -829,6 +840,19 @@ fn drop_to_data_dir_owner() -> Result<(), String> {
     Ok(())
 }
 
+// install.sh, checksums and the signature bundle are small metadata files.
+const MAX_RELEASE_FILE: u64 = 4 * 1024 * 1024;
+
+fn read_release_file(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(MAX_RELEASE_FILE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_RELEASE_FILE {
+        return Err(format!("release file exceeds {MAX_RELEASE_FILE} bytes"));
+    }
+    Ok(bytes)
+}
+
 fn upgrade(rest: &[&str]) -> ExitCode {
     if unsafe { libc::geteuid() } != 0 {
         return fail("upgrade replaces /usr/local/bin/railwatch and restarts the service: run it as root (sudo railwatch upgrade)");
@@ -859,7 +883,8 @@ fn upgrade(rest: &[&str]) -> ExitCode {
     };
     let get = |name: &str| -> Result<Vec<u8>, String> {
         let url = format!("{dir}/{name}");
-        client.get(&url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()).map(|b| b.to_vec()).map_err(|e| format!("{url}: {e}"))
+        let response = client.get(&url).send().and_then(|r| r.error_for_status()).map_err(|e| format!("{url}: {e}"))?;
+        read_release_file(response).map_err(|e| format!("{url}: {e}"))
     };
     let (script, sums) = match (get("install.sh"), get("SHA256SUMS")) {
         (Ok(a), Ok(b)) => (a, b),
@@ -1732,6 +1757,13 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_file_limit_applies_without_content_length() {
+        use std::io::Read;
+        assert_eq!(read_release_file(std::io::repeat(0).take(MAX_RELEASE_FILE)).unwrap().len() as u64, MAX_RELEASE_FILE);
+        assert!(read_release_file(std::io::repeat(0)).is_err());
+    }
 
     #[test]
     fn release_tag_comes_from_the_tarball_names() {

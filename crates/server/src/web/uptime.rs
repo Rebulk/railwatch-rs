@@ -95,7 +95,7 @@ async fn index(cx: Ctx, Path((app, env)): Path<(i64, i64)>, p: Params) -> Respon
         Ok(v) => v,
         Err(e) => return internal(e),
     };
-    let mut shared = window_props(&Params::from_query(Some(&format!("window={window}"))), now);
+    let mut shared = window_props(&Params::from_query(Some(&format!("window={window}"))).expect("fixed window"), now);
     shared["environment"] = scoped.props.clone();
     shared["saved_views"] = json!([]);
     let mut props = props;

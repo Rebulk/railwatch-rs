@@ -197,7 +197,7 @@ pub enum Refused {
     InviteOnly,
 }
 
-/// User.from_omniauth: by provider+uid, else link onto the user with the
+/// User.from_omniauth: by provider+uid, else link onto an unlinked user with the
 /// same *verified* email, else create a verified user with a random
 /// password (sign-up through Google accepts the terms). Google must have
 /// verified the email for any of it. With invite-only sign-up, a new user
@@ -212,8 +212,11 @@ pub fn from_omniauth(tx: &rusqlite::Connection, auth: &Identity, signup_open: bo
     }
     let by_email: Option<i64> = tx.query_row("SELECT id FROM users WHERE email = ? AND verified", [&email], |r| r.get(0)).optional()?;
     if let Some(id) = by_email {
-        tx.execute("UPDATE users SET provider = ?1, uid = ?2, updated_at = ?3 WHERE id = ?4", params![PROVIDER, auth.uid, now_db(), id])?;
-        return Ok(Ok(id));
+        let linked = tx.execute(
+            "UPDATE users SET provider = ?1, uid = ?2, updated_at = ?3 WHERE id = ?4 AND provider IS NULL AND uid IS NULL",
+            params![PROVIDER, auth.uid, now_db(), id],
+        )?;
+        return Ok(if linked == 1 { Ok(id) } else { Err(Refused::Invalid) });
     }
     if !signup_open {
         let invited: bool = tx.query_row(
@@ -276,6 +279,9 @@ mod tests {
         // An existing verified-email user is linked, not duplicated.
         let linked = c.tx(|tx| insert_user(tx, "Linked", "linked@example.com", &test_password(), true)).unwrap();
         assert_eq!(c.tx(|tx| from_omniauth(tx, &identity("linked@example.com", "g-2", true), true)).unwrap(), Ok(linked));
+        assert_eq!(row(&c, linked).2.as_deref(), Some("g-2"));
+        // A verified email can change hands. It cannot replace a bound subject.
+        assert_eq!(c.tx(|tx| from_omniauth(tx, &identity("Linked@example.com", "different", true), true)).unwrap(), Err(Refused::Invalid));
         assert_eq!(row(&c, linked).2.as_deref(), Some("g-2"));
         // An unverified-email user is neither linked nor duplicated.
         let unverified = c.tx(|tx| insert_user(tx, "U", "unverified@example.com", &test_password(), false)).unwrap();
