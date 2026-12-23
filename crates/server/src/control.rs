@@ -328,11 +328,7 @@ impl Control {
     /// Read through the Laravel pool without contending for the control
     /// writer. Native and envelope credentials use different indexed columns.
     pub(crate) async fn ingest_identity(&self, token: &str, sentry: bool) -> laravel::Result<Option<Environment>> {
-        use laravel::db::{
-            self,
-            sqlx::{Row, Sqlite},
-        };
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = laravel::db::default_connection()?;
         let sql = if sentry { environments!("WHERE e.sentry_token_digest = ?1", "?3") } else { environments!("WHERE e.token_digest = ?1", "?3") };
         let month = month_of(crate::time::now_micros());
         let Some(row) = connection.query(sql).bind(digest(token)).bind(month_start(&month)).bind(self.enforce_quota).select_one().await? else {
@@ -346,8 +342,8 @@ impl Control {
             events_this_month: row.try_get(4)?,
             usage_month: Some(month),
             retention_days: row.try_get(5)?,
-            ingest_followup_gc_before: micros(row.try_get(6)?),
-            raw_pruned_through: row.try_get::<Option<&str>, _>(7)?.map(micros),
+            ingest_followup_gc_before: micros(&row.try_get::<String>(6)?),
+            raw_pruned_through: row.try_get::<Option<String>>(7)?.as_deref().map(micros),
             account_id: row.try_get(8)?,
         }))
     }

@@ -237,8 +237,8 @@ async fn create(axum::Extension(state): axum::Extension<Arc<WebState>>, req: Req
         return json_body(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "body too large"}));
     };
     let now = crate::time::now_micros();
-    let request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
-    let token = TokenGuard { now, proxied }.user(&request).await;
+    let mut request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
+    let token = TokenGuard { now, proxied }.user(&mut request).await;
     let s = state.clone();
     let (status, v) = tokio::task::spawn_blocking(move || {
         let env = Env { control: &s.control, tenants: &s.tenants, readers: &s.readers, cursor_key: &s.cursor_key };
@@ -341,7 +341,7 @@ pub(super) struct TokenGuard {
 
 impl RequestGuard for TokenGuard {
     type User = Token;
-    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<Token>> {
+    async fn user(&self, request: &mut laravel::http::Request) -> laravel::Result<Option<Token>> {
         if !request.headers().contains_key(header::AUTHORIZATION)
             && let Some(claims) = self.proxied.clone()
         {

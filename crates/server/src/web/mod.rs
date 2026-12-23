@@ -165,11 +165,10 @@ pub fn application(url: &str, smtp: Option<&crate::config::Smtp>, path: &std::pa
     // from another application's directory. Never load that app's .env.
     let builder = laravel::Application::configure()
         .with_config(move |config, _| {
-            use laravel::config::database::ConnectionConfig;
-            use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteSynchronous};
+            use laravel::config::database::{ConnectionConfig, SqliteOptions, SqliteSynchronous};
             // Use the same file as Control, including paths with URL metacharacters.
             // Only Control::open creates or migrates the file. Readers use WAL.
-            let options = SqliteConnectOptions::new().filename(path).foreign_keys(true).busy_timeout(Duration::from_secs(5));
+            let options = SqliteOptions::new().filename(path).foreign_keys(true).busy_timeout(Duration::from_secs(5));
             config.database.default = "control".into();
             config.database.add_connection("control", ConnectionConfig::sqlite(options.clone().read_only(true)).max_connections(4));
             // Single-statement model mutations share one connection. SQLite
@@ -238,7 +237,8 @@ pub fn application(url: &str, smtp: Option<&crate::config::Smtp>, path: &std::pa
 /// endpoints and working-directory files are not part of Railwatch.
 pub fn mounted_routes(app: &laravel::Application) -> impl Iterator<Item = &laravel::routing::RouteInfo> {
     let mounted = std::any::type_name::<proxy_auth::VerifyProxy>();
-    app.routes().iter().filter(move |route| route.middleware.iter().any(|name| name == mounted))
+    // Laravel 0.5 lists the implicit fallback alongside registered routes. It must not shadow root ingestion.
+    app.routes().iter().filter(move |route| route.uri != "/{fallback}" && route.middleware.iter().any(|name| name == mounted))
 }
 
 async fn with_fallback(state: Arc<WebState>, fallback: Router) -> Router {
