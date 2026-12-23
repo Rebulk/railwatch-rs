@@ -542,7 +542,7 @@ fn run(
     now: i64,
     action: Action,
     token: laravel::Result<Option<Token>>,
-    params: Result<Params, ()>,
+    params: Result<Params, ParamError>,
 ) -> R<Rendered> {
     // ApiTokenAuthenticated#authenticate_user!, or the trusted proxy's user.
     let token = token
@@ -571,8 +571,8 @@ fn run(
     }
     let params = match params {
         Ok(p) => p,
-        Err(()) if action == Action::Me => Params { map: Map::new() },
-        Err(()) => return Err(Halt::Page(StatusCode::BAD_REQUEST)),
+        Err(ParamError::MalformedJson) if action == Action::Me => Params { map: Map::new() },
+        Err(_) => return Err(Halt::Page(StatusCode::BAD_REQUEST)),
     };
     let api = Api { env, now, token, params: &params };
     let scoped = if action.environment_scoped() { Some(api.environment_scoped()?) } else { None };
@@ -617,10 +617,15 @@ pub struct Params {
     map: Map<String, Value>,
 }
 
+enum ParamError {
+    MalformedJson,
+    TooDeep,
+}
+
 impl Params {
     /// `request_parameters.merge(query_parameters).merge!(path_parameters)`.
     /// Err: a body that does not parse (ParseError, 400).
-    fn parse(req: &ApiRequest, path: Vec<(&'static str, String)>) -> Result<Params, ()> {
+    fn parse(req: &ApiRequest, path: Vec<(&'static str, String)>) -> Result<Params, ParamError> {
         let mut map = Map::new();
         let ctype = req.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         let ctype = ctype.split(';').next().unwrap_or("").trim().to_string();
@@ -633,13 +638,13 @@ impl Params {
                     Ok(other) => {
                         map.insert("_json".into(), other);
                     }
-                    Err(_) => return Err(()),
+                    Err(_) => return Err(ParamError::MalformedJson),
                 }
             } else if ctype == "application/x-www-form-urlencoded" {
-                map = super::params::Params::from_query(Some(&String::from_utf8_lossy(&req.body))).0;
+                map = super::params::Params::from_query(Some(&String::from_utf8_lossy(&req.body))).map_err(|_| ParamError::TooDeep)?.0;
             }
         }
-        for (k, v) in super::params::Params::from_query(req.query.as_deref()).0 {
+        for (k, v) in super::params::Params::from_query(req.query.as_deref()).map_err(|_| ParamError::TooDeep)?.0 {
             map.insert(k, v);
         }
         for (k, v) in path {

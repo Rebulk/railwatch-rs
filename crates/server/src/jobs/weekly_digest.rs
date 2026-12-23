@@ -59,7 +59,7 @@ pub enum Outcome {
     NoRecipients,
     /// No environment had requests or job attempts in the window.
     NoTelemetry,
-    Mails(Vec<DigestMail>),
+    Mails(Vec<(i64, DigestMail)>),
     /// Reading the account's numbers failed; nothing is sent for it.
     Failed(String),
 }
@@ -94,11 +94,11 @@ pub fn build_all(control: &Control, tenants_dir: &Path, base_url: &str, now: i64
 
 fn account(control: &Control, tenants_dir: &Path, base_url: &str, id: i64, name: &str, since: i64, now: i64) -> rusqlite::Result<Outcome> {
     // account.users.where(weekly_digest: true), the SQL Rails runs.
-    let recipients: Vec<(String, String)> = control.with(|c| {
+    let recipients: Vec<(i64, String, String)> = control.with(|c| {
         c.prepare(
-            r#"SELECT "users"."name", "users"."email" FROM "users" INNER JOIN "memberships" ON "users"."id" = "memberships"."user_id" WHERE "memberships"."account_id" = ? AND "users"."weekly_digest" = TRUE"#,
+            r#"SELECT "users"."id", "users"."name", "users"."email" FROM "users" INNER JOIN "memberships" ON "users"."id" = "memberships"."user_id" WHERE "memberships"."account_id" = ? AND "users"."weekly_digest" = TRUE"#,
         )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect()
     })?;
     if recipients.is_empty() {
@@ -108,7 +108,7 @@ fn account(control: &Control, tenants_dir: &Path, base_url: &str, id: i64, name:
     if environments.is_empty() {
         return Ok(Outcome::NoTelemetry);
     }
-    Ok(Outcome::Mails(recipients.iter().map(|(user, email)| digest_mailer::weekly(base_url, user, email, name, &environments)).collect()))
+    Ok(Outcome::Mails(recipients.into_iter().map(|(uid, user, email)| (uid, digest_mailer::weekly(base_url, &user, &email, name, &environments))).collect()))
 }
 
 struct EnvRow {
@@ -197,6 +197,17 @@ fn env_digest(c: &Connection, env: &EnvRow, requests: &rollup::Summary, jobs: &r
     })
 }
 
+fn still_eligible(control: &Control, account: i64, user: i64, email: &str) -> rusqlite::Result<bool> {
+    control.with(|c| {
+        c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
+             WHERE m.account_id = ? AND u.id = ? AND u.email = ? AND u.weekly_digest = TRUE)",
+            params![account, user, email],
+            |r| r.get(0),
+        )
+    })
+}
+
 /// What one run did.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
@@ -234,7 +245,7 @@ pub async fn run_once(control: std::sync::Arc<Control>, tenants_dir: std::path::
     let mut mails = Vec::new();
     for run in runs {
         match run.outcome {
-            Outcome::Mails(m) => mails.extend(m),
+            Outcome::Mails(m) => mails.extend(m.into_iter().map(|(uid, mail)| (run.id, uid, mail))),
             Outcome::Failed(e) => {
                 report.failed += 1;
                 tracing::error!(account = run.id, error = e, "weekly digest: account skipped");
@@ -265,8 +276,19 @@ pub async fn run_once(control: std::sync::Arc<Control>, tenants_dir: std::path::
         }
         Some(Ok(m)) => m,
     };
-    for m in &mails {
-        match mailer.send(m).await {
+    for (account, user, m) in mails {
+        let c = control.clone();
+        let email = m.to.clone();
+        match tokio::task::spawn_blocking(move || still_eligible(&c, account, user, &email)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => continue,
+            error => {
+                report.failed += 1;
+                tracing::error!(account, user, ?error, "weekly digest: recipient check failed");
+                continue;
+            }
+        }
+        match mailer.send(&m).await {
             Ok(()) => report.sent += 1,
             Err(e) => {
                 report.failed += 1;
@@ -297,7 +319,7 @@ pub fn dry_run(control: &Control, tenants_dir: &Path, base_url: &str, now: i64, 
             Outcome::Failed(e) => out += &format!("\n{head}: FAILED, nothing would be sent: {e}\n"),
             Outcome::Mails(mails) => {
                 out += &format!("\n{head}: {} digest(s)\n", mails.len());
-                for m in mails {
+                for (_, m) in mails {
                     out += &format!("\n--- To: {}\n--- Subject: {}\n{}", m.to, m.subject, m.text);
                 }
             }
@@ -409,14 +431,15 @@ mod tests {
         assert!(matches!(runs[2].outcome, Outcome::NoTelemetry));
         // Only Ada (Bob has it off), and only production (staging is empty in the window, old has no file).
         assert_eq!(mails.len(), 1);
-        assert_eq!(mails[0].to, "ada@example.com");
-        assert_eq!(mails[0].subject, "[Railwatch] Acme: your week in 1 environment");
+        let (uid, mail) = &mails[0];
+        assert_eq!(mail.to, "ada@example.com");
+        assert_eq!(mail.subject, "[Railwatch] Acme: your week in 1 environment");
         assert_eq!(
-            mails[0].text,
+            mail.text,
             "Hey Ada,\n\nHere's what happened in Acme over the last 7 days.\n\nShop · production\n  100 requests, p95 120.0ms, 7.0% 5xx\n  40 job attempts, 2 failed\n  1 new issues, 1 resolved, 1 deploys\n  SHOP-2 Old (70) https://rw.example.com/issues/2\n  SHOP-1 Boom <b> (50) https://rw.example.com/issues/1\n\n\nOpen Railwatch: https://rw.example.com/dashboard\nTurn off this digest: https://rw.example.com/settings/profile\n\n"
         );
-        assert!(mails[0].html.contains("<li>1 new issue, 1 resolved, 1 deploy</li>"));
-        assert!(mails[0].html.contains("SHOP-1</a> Boom &lt;b&gt; (50)"));
+        assert!(mail.html.contains("<li>1 new issue, 1 resolved, 1 deploy</li>"));
+        assert!(mail.html.contains("SHOP-1</a> Boom &lt;b&gt; (50)"));
 
         let only = build_all(c, &f.dir.join("telemetry"), "https://rw.example.com", NOW, Some(solo)).unwrap();
         assert_eq!(only.len(), 1);
@@ -426,6 +449,14 @@ mod tests {
         assert!(out.contains(&format!("account {none} \"Empty\": skipped, no requests or job attempts in the last 7 days")));
         assert!(out.ends_with("\n1 digest(s) would be sent.\n"));
         assert!(matches!(dry_run(c, &f.dir.join("telemetry"), "u", NOW, Some(9999), "x"), Err(rusqlite::Error::QueryReturnedNoRows)));
+
+        assert!(still_eligible(c, acme, *uid, &mail.to).unwrap());
+        assert!(!still_eligible(c, acme, *uid, "old@example.com").unwrap());
+        c.with(|x| x.execute("UPDATE users SET weekly_digest = FALSE WHERE id = ?", [ada])).unwrap();
+        assert!(!still_eligible(c, acme, *uid, &mail.to).unwrap());
+        c.with(|x| x.execute("UPDATE users SET weekly_digest = TRUE WHERE id = ?", [ada])).unwrap();
+        c.with(|x| x.execute("DELETE FROM memberships WHERE account_id = ? AND user_id = ?", params![acme, ada])).unwrap();
+        assert!(!still_eligible(c, acme, *uid, &mail.to).unwrap());
     }
 
     #[tokio::test]

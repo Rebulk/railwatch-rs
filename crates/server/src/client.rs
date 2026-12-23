@@ -289,8 +289,19 @@ struct Client {
     next_id: u64,
 }
 
+fn secure_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
+    let loopback = match url.host_str() {
+        Some("localhost" | "[::1]") => true,
+        Some(host) => host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
 fn http_client() -> Result<reqwest::blocking::Client, Failure> {
     reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(120))
         .user_agent(format!("railwatch-cli/{}", railwatch_server::VERSION))
@@ -318,6 +329,10 @@ impl Client {
 
     /// One JSON-RPC request; the `result`, or a Failure saying what went wrong.
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value, Rpc> {
+        // All credential sources, including saved logins, pass through here.
+        if !secure_endpoint(&self.endpoint) {
+            return Err(Rpc::Failed(usage("use HTTPS for the server URL (HTTP is allowed only on loopback)")));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let mut req = self
@@ -337,6 +352,9 @@ impl Client {
             Rpc::Failed(fail(ERROR, format!("cannot reach {}{how}: {}", self.endpoint, error_chain(&e))))
         })?;
         let status = res.status().as_u16();
+        if res.status().is_redirection() {
+            return Err(Rpc::Failed(fail(ERROR, "redirect refused: use the final MCP endpoint URL")));
+        }
         let body = res.text().unwrap_or_default();
         let parsed: Option<Value> = serde_json::from_str(&body).ok();
         match status {
@@ -821,6 +839,16 @@ fn call(o: &Opts) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_loopback_can_use_http() {
+        for url in ["https://rw.example.com", "http://127.0.0.2:8790", "http://localhost", "http://[::1]:3000"] {
+            assert!(secure_endpoint(url), "{url}");
+        }
+        for url in ["http://rw.example.com", "http://localhost.example.com", "http://localhost@remote.example", "http://192.168.1.1", "ftp://localhost"] {
+            assert!(!secure_endpoint(url), "{url}");
+        }
+    }
 
     #[test]
     fn endpoints_end_in_mcp_whatever_was_given() {

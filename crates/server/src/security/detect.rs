@@ -46,10 +46,6 @@ pub struct History {
 pub struct Input {
     pub requests: Vec<Req>,
     pub events: Vec<Event>,
-    /// Requests whose only allowlist match was a user-agent prefix: they
-    /// still count toward secrets_probe (our tools never ask for /.env, and
-    /// a user agent is whatever the sender writes).
-    pub ua_allowed: Vec<Req>,
 }
 
 /// The first time `times` (ascending) holds `min` inside `window_us`.
@@ -85,19 +81,9 @@ pub fn detect(input: &Input, policy: &AppPolicy, hosting: &dyn HostingClassifier
             by_ip.entry(ip).or_default().push(r);
         }
     }
-    let mut ua_allowed: BTreeMap<&str, Vec<&Req>> = BTreeMap::new();
-    for r in &input.ua_allowed {
-        if let Some(ip) = r.ip.as_deref() {
-            ua_allowed.entry(ip).or_default().push(r);
-        }
-    }
-
-    // 1. secrets_probe (requests of the address, plus its UA-allowlisted ones)
-    let ips: BTreeSet<&str> = by_ip.keys().chain(ua_allowed.keys()).copied().collect();
-    for ip in &ips {
-        let mut probes: Vec<&Req> =
-            by_ip.get(ip).into_iter().flatten().chain(ua_allowed.get(ip).into_iter().flatten()).filter(|r| lists::probe(&r.path)).copied().collect();
-        probes.sort_by_key(|r| r.at);
+    // 1. secrets_probe
+    for (ip, rs) in &by_ip {
+        let probes: Vec<&Req> = rs.iter().copied().filter(|r| lists::probe(&r.path)).collect();
         let times: Vec<i64> = probes.iter().map(|r| r.at).collect();
         if let Some(at) = first_crossing(&times, th.secrets_probe.min_hits, th.secrets_probe.window_min * MIN_US) {
             let served = probes.iter().filter(|r| (200..300).contains(&r.status)).count();
@@ -451,7 +437,7 @@ mod tests {
     }
 
     fn run(requests: Vec<Req>, events: Vec<Event>) -> Vec<Signal> {
-        detect(&Input { requests, events, ua_allowed: vec![] }, &app(), &NoHosting, &History::default())
+        detect(&Input { requests, events }, &app(), &NoHosting, &History::default())
     }
 
     fn names(s: &[Signal]) -> Vec<(&str, &str)> {

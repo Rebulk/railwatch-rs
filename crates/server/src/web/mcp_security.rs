@@ -2433,8 +2433,7 @@ mod tests {
         sorted.dedup();
         assert_eq!((seen.len(), sorted.len()), (48, 48), "each once");
         assert_eq!(seen.first().map(String::as_str), Some("mcp23-1"), "newest first");
-        // Requests at one instant are never split by a page: the page takes
-        // all of them, so next (before: that instant) skips none.
+        // Tied timestamps page without skipping or repeating a request.
         let c = f.tenant();
         for i in 0..5 {
             req_at(&c, &format!("same{i}"), NOW - 7 * MIN, "DELETE", "/carts/:id(.:format)", 410, None, d("203.0.113.77", "/carts/1", "agent/1"));
@@ -2444,8 +2443,17 @@ mod tests {
         assert_eq!(g["entries"][0]["count"], 5, "{g}");
         let mut args = g["entries"][0]["expand"].clone();
         args["limit"] = json!(2);
-        let p = f.tool("search_requests", args);
-        assert_eq!((p["rows"].as_array().map(Vec::len), p.get("next")), (Some(5), None), "{p}");
+        let mut seen = std::collections::HashSet::new();
+        for size in [2, 2, 1] {
+            let p = f.tool("search_requests", args);
+            let rows = p["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), size, "{p}");
+            for row in rows {
+                assert!(seen.insert(row["execution_id"].as_str().unwrap().to_owned()));
+            }
+            args = p["next"].clone();
+        }
+        assert!(args.is_null());
         // Another group's id lists nothing of this one.
         let mut wrong = e["expand"].clone();
         wrong["group"] = json!("0000000000");
@@ -2495,7 +2503,7 @@ mod tests {
             .unwrap();
         };
         for i in 0..30 {
-            log(&format!("img{i}"), 40 + i, "warn", &format!("Generating image variants for blob {}/{}", 100 + i, i * 7));
+            log(&format!("img{i}"), 40, "warn", &format!("Generating image variants for blob {}/{}", 100 + i, i * 7));
         }
         for i in 0..5 {
             log(&format!("pay{i}"), 80 + i, "warn", &format!("Payment failed for order {i}"));
@@ -2530,6 +2538,7 @@ mod tests {
         let mut ids = vec![];
         loop {
             let p = f.tool("search_logs", args.clone());
+            assert!(p["data"].as_array().unwrap().len() <= 12);
             assert_eq!(p["meta"]["group_rows"].as_i64(), Some(30 - ids.len() as i64), "{p}");
             for r in p["data"].as_array().unwrap() {
                 assert!(r["message"].as_str().unwrap().starts_with("Generating image variants for blob "), "{r}");

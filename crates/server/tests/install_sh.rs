@@ -169,8 +169,20 @@ fn install_sh_never_puts_alert_secrets_on_setups_command_line() {
     assert!(main.contains("\"RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET\"") && main.contains("\"RAILWATCH_SETUP_ALERT_SLACK\""), "setup reads them");
 }
 
-/// `railwatch setup` takes the webhook secret and Slack URL from its
-/// environment (what install.sh passes), and stores them as the flags would.
+#[test]
+fn secret_flags_fail_with_migration_guidance() {
+    for (command, flag, var) in [
+        ("setup", "--alert-webhook-secret", "RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET"),
+        ("setup", "--alert-slack", "RAILWATCH_SETUP_ALERT_SLACK"),
+        ("import-rails", "--ar-primary-key", "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY"),
+        ("import-rails", "--ar-key-derivation-salt", "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_railwatch")).args([command, flag, "private-value"]).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(var) && !error.contains("private-value"), "{error}");
+    }
+}
+
 #[test]
 fn setup_reads_alert_secrets_from_its_environment() {
     let dir = std::env::temp_dir().join(format!("rw-setup-env-{}", std::process::id()));

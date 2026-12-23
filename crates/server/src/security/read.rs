@@ -16,8 +16,6 @@ use crate::dashboard::filter_query;
 pub struct Read {
     pub requests: Vec<Req>,
     pub events: Vec<Event>,
-    /// UA-allowlisted requests, kept for secrets_probe only.
-    pub ua_allowed: Vec<Req>,
     pub suppressed: i64,
     pub requests_capped: bool,
     pub events_capped: bool,
@@ -134,13 +132,11 @@ pub fn window(conn: &Connection, from: i64, to: i64, max_requests: usize, max_ev
         Err(e) => return Err(e),
     };
     let mut out = Read { requests_capped, events_capped, ..Default::default() };
+    // A request user agent is self-reported and cannot establish trust.
     for r in all {
         let by_net_or_user = r.ip.as_deref().is_some_and(|i| allow.ip(i)) || r.user_ref.as_deref().is_some_and(|u| allow.user(u));
         if by_net_or_user {
             out.suppressed += 1;
-        } else if r.ua.as_deref().is_some_and(|u| allow.ua(u)) {
-            out.suppressed += 1;
-            out.ua_allowed.push(r);
         } else {
             out.requests.push(r);
         }

@@ -35,8 +35,9 @@ The endpoint comes from the first of these that is set:
    dashboard elsewhere (the CRM uses `/monitoring`) already sets
    `RAILWATCH_SERVER_MOUNT_PATH`, and the client reads it.
 
-You can give the dashboard's address or the `/mcp` endpoint itself:
-`/mcp` is appended when it is missing.
+Use HTTPS for remote servers. HTTP works only with `localhost`, a
+`127.0.0.0/8` address or `[::1]`. The client appends `/mcp` when missing
+and refuses redirects, so use the final address of the server.
 
 The token is sent as `Authorization: Bearer`, and comes from `--token`,
 `RAILWATCH_TOKEN`, or the token saved for that URL by `railwatch login`.

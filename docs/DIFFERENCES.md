@@ -581,8 +581,7 @@ events.
    (secret_key_base, "railwatch integration settings"); stored as
    `rwenc:v1:<base64url(nonce || ciphertext)>`. `import-rails` given Rails'
    `active_record_encryption` primary_key and key_derivation_salt
-   (`--ar-primary-key`/`--ar-key-derivation-salt` or the
-   `ACTIVE_RECORD_ENCRYPTION_*` env vars) decrypts each Rails-encrypted
+   (via the `ACTIVE_RECORD_ENCRYPTION_*` env vars) decrypts each Rails-encrypted
    column (PBKDF2-HMAC-SHA256 x 65536, AES-256-GCM, zlib when `c`;
    active_record_encryption.rs) and re-encrypts it here, so nothing needs
    re-entering (bench/install/ar_import_proof.sh: three integrations Rails
@@ -617,7 +616,7 @@ events.
    SSRF to anyone who can edit an integration. **`RAILWATCH_ALERT_CA_FILE`**
    adds a PEM bundle to the trusted roots; an unreadable file fails the
    delivery with its path.
-8. **`railwatch setup --alert-webhook/--alert-slack/--alert-email`** creates
+8. **`railwatch setup` with a webhook, Slack URL or email address** creates
    the integration and rules for new_issue, regressed_issue,
    silent_environment, environment_recovered (no Rails counterpart).
 
