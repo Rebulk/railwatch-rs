@@ -302,7 +302,7 @@ struct IngestGuard(Action);
 
 impl RequestGuard for IngestGuard {
     type User = Environment;
-    async fn user(&self, request: &laravel::http::Request) -> laravel::Result<Option<Environment>> {
+    async fn user(&self, request: &mut laravel::http::Request) -> laravel::Result<Option<Environment>> {
         let sentry = self.0 == Action::SentryEnvelope;
         let token = if sentry { sentry_token(request.headers(), request.uri().query()) } else { bearer_token(request.headers()) };
         let Some(token) = token.filter(|value| !value.is_empty()) else { return Ok(None) };
@@ -356,8 +356,8 @@ async fn dispatch(state: Arc<AppState>, req: Request, action: Option<Action>, is
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let request = laravel::http::Request::from_http(req);
-    let env = match IngestGuard(action).user(&request).await {
+    let mut request = laravel::http::Request::from_http(req);
+    let env = match IngestGuard(action).user(&mut request).await {
         Ok(env) => env,
         Err(error) => {
             tracing::error!(%error, "ingest environment lookup failed");

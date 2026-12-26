@@ -41,7 +41,7 @@ pub(super) struct BrowserGuard {
 
 impl RequestGuard for BrowserGuard {
     type User = Identity;
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Identity>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Identity>> {
         if let Some(proxy_auth::Proxied(claims)) = request.extension::<proxy_auth::Proxied>().cloned() {
             let state = request.extension::<Arc<WebState>>().expect("web state");
             // Provisioning and membership binding must remain one transaction.
@@ -145,28 +145,28 @@ mod tests {
         control
             .application()
             .scope(async || {
-                let request = Request::from_http(axum::extract::Request::default());
+                let mut request = Request::from_http(axum::extract::Request::default());
                 let signed = session_cookie(id).await.unwrap().unwrap();
                 let guard = |cookie| BrowserGuard { cookie: Some(cookie), preferred: None };
                 let current = guard(signed);
                 let bare = guard(id.to_string());
-                let identity = current.user(&request).await.unwrap().unwrap();
+                let identity = current.user(&mut request).await.unwrap().unwrap();
                 assert_eq!(identity.user.email, "alice@example.test");
                 assert!(identity.account.is_none());
                 assert!(serde_json::to_value(&identity.user).unwrap().get("password_digest").is_none());
-                assert!(bare.user(&request).await.unwrap().is_none());
+                assert!(bare.user(&mut request).await.unwrap().is_none());
                 control
                     .tx(|tx| {
                         tx.execute("UPDATE sessions SET token=NULL WHERE id=?", [id])?;
                         Ok(())
                     })
                     .unwrap();
-                assert!(current.user(&request).await.unwrap().is_none());
-                assert!(bare.user(&request).await.unwrap().is_some());
+                assert!(current.user(&mut request).await.unwrap().is_none());
+                assert!(bare.user(&mut request).await.unwrap().is_some());
                 assert_eq!(revoke_session(id, identity.user.id + 1).await.unwrap(), 0);
                 assert_eq!(revoke_session(id, identity.user.id).await.unwrap(), 1);
                 assert!(control.with(|tx| control::session_cookie(tx, id)).unwrap().is_none());
-                assert!(bare.user(&request).await.unwrap().is_none());
+                assert!(bare.user(&mut request).await.unwrap().is_none());
                 assert!(session_cookie(id).await.unwrap().is_none());
             })
             .await;

@@ -209,7 +209,7 @@ fn csrf_ok(headers: &HeaderMap, expected: &str) -> bool {
     given.is_some_and(|g| g.as_bytes().ct_eq(expected.as_bytes()).into())
 }
 
-async fn middleware(state: Arc<WebState>, request: Request, next: Next) -> Response {
+async fn middleware(state: Arc<WebState>, mut request: Request, next: Next) -> Response {
     let jar = cookies::parse(request.headers());
     let session = SessionHandle(Arc::new(Mutex::new(SessionData::load(&state.keys, &jar))));
     // "<session id>.<token>" (control::session_cookie).
@@ -218,7 +218,7 @@ async fn middleware(state: Arc<WebState>, request: Request, next: Next) -> Respo
     let account_pref: Option<i64> =
         cookies::get(&jar, cookies::ACCOUNT_ID).and_then(|c| state.keys.verify(cookies::ACCOUNT_ID, c)).and_then(|v| v.parse().ok());
     let guard = super::identity::BrowserGuard { cookie: session_cookie, preferred: account_pref };
-    let identity = match guard.user(&request).await {
+    let identity = match guard.user(&mut request).await {
         Ok(identity) => identity,
         Err(e) if e.status() == StatusCode::FORBIDDEN => {
             return Response::new((StatusCode::FORBIDDEN, "Forbidden: the trusted proxy has no account on this server"));

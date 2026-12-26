@@ -180,7 +180,7 @@ struct CableGuard;
 impl RequestGuard for CableGuard {
     type User = Viewer;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Viewer>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Viewer>> {
         if !super::session::same_origin(request.headers()) {
             return Ok(None);
         }
@@ -212,10 +212,10 @@ impl RequestGuard for CableGuard {
     }
 }
 
-pub(super) async fn upgrade(hub: Inject<Hub>, ws: WebSocketUpgrade, request: Request) -> Response {
+pub(super) async fn upgrade(hub: Inject<Hub>, ws: WebSocketUpgrade, mut request: Request) -> Response {
     let state = request.extension::<Arc<WebState>>().expect("web state");
     let app = state.control.application().clone();
-    let user = CableGuard.user(&request).await.unwrap_or_else(|error| {
+    let user = CableGuard.user(&mut request).await.unwrap_or_else(|error| {
         tracing::error!(%error, "cable session lookup failed");
         None
     });

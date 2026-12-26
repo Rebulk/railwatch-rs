@@ -99,8 +99,8 @@ async fn handle(state: Arc<WebState>, req: Request, endpoint: Option<&Endpoint>)
         return error_page(StatusCode::NOT_FOUND, &parts.headers, route_format(parts.uri.path()), false).into_response();
     };
     let now = crate::time::now_micros();
-    let request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
-    let token = super::mcp::TokenGuard { now, proxied }.user(&request).await;
+    let mut request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
+    let token = super::mcp::TokenGuard { now, proxied }.user(&mut request).await;
     let (parts, _) = request.into_http().into_parts();
     let req = ApiRequest {
         method: parts.method,
