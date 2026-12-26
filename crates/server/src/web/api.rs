@@ -626,6 +626,8 @@ impl Params {
     /// `request_parameters.merge(query_parameters).merge!(path_parameters)`.
     /// Err: a body that does not parse (ParseError, 400).
     fn parse(req: &ApiRequest, path: Vec<(&'static str, String)>) -> Result<Params, ParamError> {
+        // Me ignores malformed JSON, but the query depth limit applies independently.
+        let query = super::params::Params::from_query(req.query.as_deref()).map_err(|_| ParamError::TooDeep)?;
         let mut map = Map::new();
         let ctype = req.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         let ctype = ctype.split(';').next().unwrap_or("").trim().to_string();
@@ -644,9 +646,7 @@ impl Params {
                 map = super::params::Params::from_query(Some(&String::from_utf8_lossy(&req.body))).map_err(|_| ParamError::TooDeep)?.0;
             }
         }
-        for (k, v) in super::params::Params::from_query(req.query.as_deref()).map_err(|_| ParamError::TooDeep)?.0 {
-            map.insert(k, v);
-        }
+        map.extend(query.0);
         for (k, v) in path {
             map.insert(k.to_string(), Value::String(v));
         }
@@ -2260,6 +2260,14 @@ mod tests {
         };
         assert_eq!(bad("/api/v1/accounts", headers.clone()), 400);
         assert_eq!(bad("/api/v1/me", headers.clone()), 200, "MeController never reads params");
+        let deep = ApiRequest {
+            method: Method::GET,
+            path: "/api/v1/me".into(),
+            query: Some(format!("x{}=1", "[y]".repeat(17))),
+            headers: headers.clone(),
+            body: Bytes::from("{bad"),
+        };
+        assert_eq!(call(&env, &f.limit, NOW, &deep).status, 400);
         let mut anon = headers.clone();
         anon.remove(header::AUTHORIZATION);
         assert_eq!(bad("/api/v1/accounts", anon), 401, "authentication runs before params are parsed");

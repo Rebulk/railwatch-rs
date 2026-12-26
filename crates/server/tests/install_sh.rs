@@ -177,7 +177,15 @@ fn secret_flags_fail_with_migration_guidance() {
         ("import-rails", "--ar-primary-key", "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY"),
         ("import-rails", "--ar-key-derivation-salt", "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT"),
     ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_railwatch")).args([command, flag, "private-value"]).output().unwrap();
+        let dir = std::env::temp_dir().join(format!("rw-secret-flags-{}-{flag}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_railwatch"))
+            .args([command, flag, "private-value"])
+            .env_clear()
+            .env("RAILWATCH_DATA_DIR", &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && error.contains(var) && !error.contains("private-value"), "{error}");
     }
