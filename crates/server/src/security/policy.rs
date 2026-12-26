@@ -124,7 +124,7 @@ impl Allowlist {
         self.ua_prefixes.iter().any(|p| !p.is_empty() && ua.starts_with(p.as_str()))
     }
 
-    /// Whether any of what a request or event carries names our own traffic.
+    /// Only security events honor UA prefixes. Requests use IP and user matches.
     pub fn matches(&self, ip: Option<&str>, user_ref: Option<&str>, ua: Option<&str>) -> bool {
         ip.is_some_and(|i| self.ip(i)) || user_ref.is_some_and(|u| self.user(u)) || ua.is_some_and(|u| self.ua(u))
     }

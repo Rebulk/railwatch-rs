@@ -8,6 +8,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
+const MAX_DEPTH: usize = 16;
 /// 1 MiB is far beyond any form here.
 const MAX_BODY: usize = 1 << 20;
 
@@ -69,33 +70,37 @@ impl Params {
         }
     }
 
-    pub fn from_query(q: Option<&str>) -> Params {
+    pub fn from_query(q: Option<&str>) -> Result<Params, Rejection> {
         let mut p = Params::default();
         if let Some(q) = q {
             for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-                p.insert_rack(&k, Value::String(v.into_owned()));
+                p.insert_rack(&k, Value::String(v.into_owned()))?;
             }
         }
-        p
+        Ok(p)
     }
 
     /// Rack's nested parameter names: `a[b][c]`, `a[]`.
-    fn insert_rack(&mut self, name: &str, value: Value) {
+    fn insert_rack(&mut self, name: &str, value: Value) -> Result<(), Rejection> {
         let (head, rest) = match name.find('[') {
             Some(i) => (&name[..i], &name[i..]),
             None => (name, ""),
         };
         if head.is_empty() {
-            return;
+            return Ok(());
         }
         let mut keys: Vec<&str> = Vec::new();
         let mut r = rest;
         while let Some(stripped) = r.strip_prefix('[') {
             let Some(end) = stripped.find(']') else { break };
+            if keys.len() == MAX_DEPTH {
+                return Err(Rejection(StatusCode::BAD_REQUEST, "parameter nesting too deep"));
+            }
             keys.push(&stripped[..end]);
             r = &stripped[end + 1..];
         }
         insert_path(&mut self.0, head, &keys, value);
+        Ok(())
     }
 
     fn merge(&mut self, other: Map<String, Value>) {
@@ -128,6 +133,7 @@ fn insert_path(map: &mut Map<String, Value>, head: &str, keys: &[&str], value: V
     }
 }
 
+#[derive(Debug)]
 pub struct Rejection(StatusCode, &'static str);
 
 impl IntoResponse for Rejection {
@@ -140,7 +146,7 @@ impl<S: Send + Sync> FromRequest<S> for Params {
     type Rejection = Rejection;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        let mut p = Params::from_query(req.uri().query());
+        let mut p = Params::from_query(req.uri().query())?;
         let ctype = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await.map_err(|_| Rejection(StatusCode::PAYLOAD_TOO_LARGE, "body too large"))?;
         if body.is_empty() {
@@ -154,7 +160,7 @@ impl<S: Send + Sync> FromRequest<S> for Params {
             }
         } else if ctype.starts_with("application/x-www-form-urlencoded") {
             for (k, v) in form_urlencoded::parse(&body) {
-                p.insert_rack(&k, Value::String(v.into_owned()));
+                p.insert_rack(&k, Value::String(v.into_owned()))?;
             }
         }
         Ok(p)
@@ -165,9 +171,26 @@ impl<S: Send + Sync> FromRequest<S> for Params {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn nesting_limit_applies_to_query_and_form() {
+        for depth in [MAX_DEPTH, MAX_DEPTH + 1] {
+            let data = format!("x{}=1", "%5By%5D".repeat(depth));
+            let query = Request::builder().uri(format!("/?{data}")).body(axum::body::Body::empty()).unwrap();
+            let form = Request::builder().header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(axum::body::Body::from(data)).unwrap();
+            for req in [query, form] {
+                let result = Params::from_request(req, &()).await;
+                if depth == MAX_DEPTH {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result.unwrap_err().into_response().status(), StatusCode::BAD_REQUEST);
+                }
+            }
+        }
+    }
+
     #[test]
     fn rack_names_nest_and_casts_follow_rails() {
-        let p = Params::from_query(Some("a=1&params[sort]=p95&params[dir]=desc&scopes[]=read&scopes[]=api&terms=on&wd=0&e="));
+        let p = Params::from_query(Some("a=1&params[sort]=p95&params[dir]=desc&scopes[]=read&scopes[]=api&terms=on&wd=0&e=")).unwrap();
         assert_eq!(p.s("a"), "1");
         assert_eq!(p.get("params").unwrap()["sort"], "p95");
         assert_eq!(p.strings("scopes"), ["read", "api"]);

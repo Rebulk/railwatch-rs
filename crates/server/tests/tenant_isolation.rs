@@ -1299,6 +1299,7 @@ const FILTER_ARGS: &[&str] = &[
     "limit",
     "shape",
     "group",
+    "group_before_id",
     "max_tokens",
     "level",
     "has_errors",

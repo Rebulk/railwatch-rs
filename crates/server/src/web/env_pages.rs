@@ -387,7 +387,10 @@ async fn page(cx: Ctx, component: &'static str, segments: Vec<(String, String)>,
         Ok(s) => s,
         Err(r) => return r,
     };
-    let params = Params::from_query(q.as_deref());
+    let params = match Params::from_query(q.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     let views = match saved_views(&scoped, cx.user_id(), &cx.state.config.base_path).await {
         Ok(v) => v,
         Err(e) => {
@@ -542,7 +545,7 @@ mod tests {
 
     #[test]
     fn window_presets_and_steps_match_the_gem() {
-        let p = Params::from_query(Some("window=7d&step=1d"));
+        let p = Params::from_query(Some("window=7d&step=1d")).unwrap();
         let w = window_props(&p, 1_791_900_000_000_000);
         assert_eq!(w["window"], "7d");
         assert_eq!(w["step"], "1d");
@@ -556,7 +559,7 @@ mod tests {
     /// frontend keeps it on navigation instead of falling back to 24h.
     #[test]
     fn a_custom_range_is_reported_as_custom() {
-        let p = Params::from_query(Some("from=2026-10-01T00:00:00Z&to=2026-10-03T00:00:00Z"));
+        let p = Params::from_query(Some("from=2026-10-01T00:00:00Z&to=2026-10-03T00:00:00Z")).unwrap();
         let w = window_props(&p, 1_791_900_000_000_000);
         assert_eq!(w["window"], "custom");
         assert_eq!(w["range"]["from"], "2026-10-01T00:00:00.000000Z");

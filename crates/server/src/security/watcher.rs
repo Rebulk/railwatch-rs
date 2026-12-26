@@ -132,7 +132,7 @@ pub fn evaluate(
     };
     #[cfg(test)]
     tests::fault(base_url);
-    let input = Input { requests: r.requests, events: r.events, ua_allowed: r.ua_allowed };
+    let input = Input { requests: r.requests, events: r.events };
     let signals = detect::detect(&input, app, hosting, &history);
     let applied = control.with(|c| incidents::apply(c, target, app, w, &signals, &input.events, now, base_url)).map_err(e)?;
     let hour = (now.div_euclid(1_000_000).rem_euclid(86_400)) / 3600;

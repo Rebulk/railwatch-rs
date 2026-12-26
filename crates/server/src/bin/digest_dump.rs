@@ -24,7 +24,7 @@ fn main() {
     for run in runs {
         match run.outcome {
             Outcome::Mails(mails) => {
-                out.extend(mails.into_iter().map(|m| json!({"account_id": run.id, "to": [m.to], "subject": m.subject, "text": m.text, "html": m.html})))
+                out.extend(mails.into_iter().map(|(_, m)| json!({"account_id": run.id, "to": [m.to], "subject": m.subject, "text": m.text, "html": m.html})))
             }
             Outcome::Failed(e) => panic!("account {}: {e}", run.id),
             Outcome::NoRecipients | Outcome::NoTelemetry => {}

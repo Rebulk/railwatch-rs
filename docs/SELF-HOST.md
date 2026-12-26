@@ -13,7 +13,7 @@ it, and ports 443 and 80 open to the internet.
 ```sh
 curl -fsSL https://github.com/Rebulk/railwatch-rs/releases/latest/download/install.sh \
   | sudo sh -s -- --domain monitor.example.com --email you@example.com \
-                  --alert-slack https://hooks.slack.com/services/T.../B.../...
+                  --alert-slack-file /root/slack-url
 ```
 
 It asks for the admin password, then prints the two lines your Rails app
@@ -56,9 +56,12 @@ Non-interactive (CI, cloud-init): put the password in a file and pass
 `--password-file /root/pw` (with `curl | sh`, stdin is the script, so
 `--password-stdin` only works when you run the script as a file).
 
-**Alerts are part of setup, on purpose.** Pass one of `--alert-webhook URL
-[--alert-webhook-secret S]`, `--alert-slack URL`, `--alert-email ADDR`
-(needs SMTP, below). That destination gets new and regressed issues and,
+**Alerts during setup.** With `install.sh`, use `--alert-webhook URL`
+(with optional `--alert-webhook-secret-file PATH`), `--alert-slack-file PATH`
+or `--alert-email ADDR` (requires SMTP). When calling `railwatch setup`
+directly, replace `--alert-webhook-secret` and `--alert-slack` with the
+environment variables `RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET` and
+`RAILWATCH_SETUP_ALERT_SLACK`. The destination gets new and regressed issues and,
 most importantly, "your app stopped reporting". Without one nothing tells
 you the app is down.
 
@@ -67,7 +70,7 @@ to every user on the server (`ps`, `/proc/<pid>/cmdline`) while it runs.
 For secrets, use the file forms, which read the first line of a file (`-`
 reads stdin): `--alert-webhook-secret-file PATH`, `--alert-slack-file PATH`
 (the Slack URL is the credential) and
-`--backup-s3-secret-access-key-file PATH`. The old flags still work. The
+`--backup-s3-secret-access-key-file PATH`. The installer still accepts the old flags. The
 installer hands the webhook secret and Slack URL to `railwatch setup`
 through its environment (`RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET`,
 `RAILWATCH_SETUP_ALERT_SLACK`), never its command line.
@@ -623,12 +626,13 @@ Keep `/var/lib/railwatch` (or the backup bucket) if you might come back.
    copied: keep `/srv/old/telemetry` (or move it under the data dir first
    and pass that path).
 3. **Integration secrets.** Rails encrypted webhook URLs, secrets and Slack
-   URLs with Active Record encryption. Pass Rails' keys (from
-   `bin/rails credentials:show`, `active_record_encryption.primary_key` and
-   `key_derivation_salt`, or the `ACTIVE_RECORD_ENCRYPTION_*` env vars the
-   cloud's deploy sets; rotated keys: `--ar-primary-key` once per key,
-   oldest first) and each one is decrypted and re-encrypted with this
-   install's key. Without them the import lists each such integration as
+   URLs with Active Record encryption. For `railwatch import-rails`, replace
+   `--ar-primary-key` and `--ar-key-derivation-salt` with the environment
+   variables `ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY` and
+   `ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT`. Set
+   `ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS` to the comma-separated older
+   keys, oldest first. The importer re-encrypts settings with this install's
+   key. Without them the import lists each such integration as
    UNREADABLE and you re-enter it. `railwatch integrations` shows whether
    any are left. Proof against Rails 8.1's own encryption:
    `bench/install/ar_import_proof.sh`.

@@ -13,7 +13,7 @@
 //! 4. people upserted;
 //! 5. the ingest_batches row; 6. the ingest_receipts row (receipted only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use md5::{Digest, Md5};
 use rusqlite::{Connection, ToSql, params_from_iter, types::ToSqlOutput, types::ValueRef};
@@ -374,18 +374,30 @@ fn index_logs(t: &mut dyn Target, ids: &[(usize, i64)]) -> Result<(), WriteError
 
 fn link_profiles(t: &mut dyn Target, p: &Prepared) -> Result<(), WriteError> {
     let Some((_, rows)) = p.tables.iter().find(|(t, _)| *t == "profiles") else { return Ok(()) };
-    let mut ids: Vec<&str> = Vec::new();
-    for row in rows {
-        if let Some((_, Bind::Text(id))) = row.iter().find(|(c, _)| *c == "execution_id")
-            && !ids.contains(&id.as_str())
-        {
-            ids.push(id);
-        }
-    }
+    let ids = profile_execution_ids(rows);
     if ids.is_empty() {
         return Ok(());
     }
     t.link_profiles(&ids)
+}
+
+fn profile_execution_ids(rows: &[Row]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let mut ids: Vec<&str> = Vec::new();
+    for row in rows {
+        if let Some((_, Bind::Text(id))) = row.iter().find(|(c, _)| *c == "execution_id")
+            && seen.insert(id.as_str())
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+#[test]
+fn profiles_link_each_execution_once_in_first_seen_order() {
+    let rows: Vec<Row> = ["b", "a", "b", "c", "a"].into_iter().map(|id| vec![("execution_id", Bind::Text(id.into()))]).collect();
+    assert_eq!(profile_execution_ids(&rows), ["b", "a", "c"]);
 }
 
 /// The Rails statement: each execution's profile_id = its newest profile.

@@ -812,6 +812,14 @@ fn ruby_interpolate(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 // Arguments: `args["x"]` with Ruby's present?/to_s/to_i
 
+/// The inclusive before: bound and last row id form a keyset cursor.
+/// Only narrow the original filters, even for caller-supplied ids.
+fn resume_group(cond: &mut filter_query::Cond, table: &str, a: &Args) {
+    if let (Some(id), Some((_, hi))) = (a.get("group_before_id").as_i64(), cond.range) {
+        cond.and(format!("({table}.occurred_at, {table}.id) < (?, ?)"), vec![qt(hi).into(), id.into()]);
+    }
+}
+
 struct Args<'a>(&'a Map<String, Value>);
 
 impl Args<'_> {
@@ -879,7 +887,7 @@ pub(crate) fn ruby_to_i(v: &Value) -> Option<i64> {
 /// `[value.to_i.nonzero?&.abs || default, max].min`
 fn clamp(v: &Value, default: i64, max: i64) -> Result<i64, Fail> {
     let i = to_i(v)?;
-    Ok(if i == 0 { default } else { i.abs() }.min(max))
+    Ok(if i == 0 { default } else { i.saturating_abs() }.min(max))
 }
 
 /// `/\A[1-9]\d*\z/.match?(value.to_s)`
@@ -1725,7 +1733,7 @@ impl Mcp<'_> {
         };
         let budget = compact::budget(a)?;
         self.with_telemetry(&env, |conn| {
-            let all = filter_query::requests(conn, &parsed, from, to)?;
+            let mut all = filter_query::requests(conn, &parsed, from, to)?;
             let access = self.security_access();
             if shape == Shape::Grouped && group.is_none() {
                 let mut groups = compact::Groups::default();
@@ -1739,18 +1747,16 @@ impl Mcp<'_> {
             }
             let mut page_note = None;
             let rows = match &group {
-                // The group's requests, newest first: `limit` of them, and any
-                // more at the same instant as the last (so `before` pages on
-                // without skipping one).
                 Some(g) => {
+                    resume_group(&mut all, "executions", a);
                     let (mut ids, mut more, mut last) = (vec![], 0i64, None);
-                    let scanned = request_scan::scan(conn, &all, request_scan::MAX_SCAN, |r| {
+                    let scanned = request_scan::scan_page(conn, &all, request_scan::MAX_SCAN, |r, id| {
                         if compact::request_group(r) != *g {
                             return;
                         }
-                        if ids.len() < limit as usize || last == Some(r.at) {
-                            ids.push(r.execution_id.to_string());
-                            last = Some(r.at);
+                        if ids.len() < limit as usize {
+                            ids.push(id);
+                            last = Some((r.at, id));
                         } else {
                             more += 1;
                         }
@@ -1762,8 +1768,8 @@ impl Mcp<'_> {
                     db::query(
                         conn,
                         "SELECT \"executions\".* FROM \"executions\" WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 \
-                         AND \"executions\".\"execution_id\" IN (SELECT value FROM json_each(?1)) ORDER BY \"executions\".\"occurred_at\" DESC",
-                        [list, db::qt(lo), db::qt(hi)],
+                         AND \"executions\".\"id\" IN (SELECT value FROM json_each(?1)) ORDER BY \"executions\".\"occurred_at\" DESC, \"executions\".\"id\" DESC LIMIT ?4",
+                        params![list, db::qt(lo), db::qt(hi), limit],
                     )?
                 }
                 None => {
@@ -1794,11 +1800,11 @@ impl Mcp<'_> {
             if let (Some(g), Some((listed, more, last, scanned))) = (&group, page_note) {
                 db::merge_into(&mut v, "group", Value::from(g.clone()));
                 db::merge_into(&mut v, "group_rows", Value::from(listed + more));
-                if more > 0 {
+                if more > 0 && let Some((at, id)) = last {
                     let mut p = parsed.clone();
-                    p.fields.insert("before".into(), crate::time::iso8601_6(last.unwrap_or(0) - 1));
+                    p.fields.insert("before".into(), crate::time::iso8601_6(at));
                     if let Some(q) = compact::continuation_q(&p) {
-                        let next = json!({"q": q, "window": a.presence("window").unwrap_or_else(|| "24h".into()), "group": g});
+                        let next = json!({"q": q, "window": a.presence("window").unwrap_or_else(|| "24h".into()), "group": g, "group_before_id": id, "limit": limit});
                         db::merge_into(&mut v, "next", next);
                     }
                 }
@@ -2128,7 +2134,10 @@ impl Mcp<'_> {
                 "logs" => (Resource::Logs, "logs", "Railwatch::Telemetry::Log", "\"logs\".*", Order::Recent),
                 _ => (Resource::Queries, "queries", "Railwatch::Telemetry::Query", models::QUERY_WITH_SQL, Order::Slowest),
             };
-            let cond = filter_query::apply(conn, res, q_s.as_deref(), from, to, &[])?;
+            let mut cond = filter_query::apply(conn, res, q_s.as_deref(), from, to, &[])?;
+            if group.is_some() {
+                resume_group(&mut cond, table, a);
+            }
             let capped = cond.capped;
             let capped_note = || {
                 Value::from(format!(
@@ -2188,8 +2197,6 @@ impl Mcp<'_> {
                 return Ok(v);
             }
             let (rows, meta) = match &group {
-                // The group's records, newest first: `limit` of them and any
-                // more at the same instant as the last.
                 Some(g) => {
                     // The group's ids from the fold's columns, then its rows.
                     let all = newest(fold_select)?;
@@ -2200,9 +2207,8 @@ impl Mcp<'_> {
                         if compact::record_group(exceptions, &r, &mut templates) != *g {
                             continue;
                         }
-                        let at = r.t("occurred_at");
-                        if (rows.len() as i64) < page_limit || last == Some(at) {
-                            last = Some(at);
+                        if (rows.len() as i64) < page_limit {
+                            last = r.t("occurred_at").zip(r.i("id"));
                             rows.push(r);
                         } else {
                             more += 1;
@@ -2215,20 +2221,20 @@ impl Mcp<'_> {
                         conn,
                         &format!(
                             "SELECT {select} FROM \"{table}\" WHERE \"{table}\".\"occurred_at\" BETWEEN ?2 AND ?3 \
-                             AND \"{table}\".\"id\" IN (SELECT value FROM json_each(?1)) ORDER BY \"{table}\".\"occurred_at\" DESC, \"{table}\".\"id\" DESC"
+                             AND \"{table}\".\"id\" IN (SELECT value FROM json_each(?1)) ORDER BY \"{table}\".\"occurred_at\" DESC, \"{table}\".\"id\" DESC LIMIT ?4"
                         ),
-                        [list, db::qt(lo), db::qt(hi)],
+                        params![list, db::qt(lo), db::qt(hi), page_limit],
                     )?;
                     let mut meta = crate::obj! { "group" => g.clone(), "group_rows" => rows.len() as i64 + more };
                     if capped {
                         let note = format!("Read the newest {RECORD_SCAN} records of q and the window; the group's older ones are not here. Narrow q or the window.");
                         db::merge_into(&mut meta, "scan", json!({"scanned": RECORD_SCAN, "capped": true, "note": note}));
                     }
-                    if more > 0 {
+                    if more > 0 && let Some((at, id)) = last {
                         let mut p = parsed.clone();
-                        p.fields.insert("before".into(), crate::time::iso8601_6(last.flatten().unwrap_or(0) - 1));
+                        p.fields.insert("before".into(), crate::time::iso8601_6(at));
                         if let Some(q) = compact::continuation_q(&p) {
-                            db::merge_into(&mut meta, "next", json!({"q": q, "window": window, "group": g}));
+                            db::merge_into(&mut meta, "next", json!({"q": q, "window": window, "group": g, "group_before_id": id, "limit": page_limit, "resource": resource}));
                         }
                     }
                     (rows, meta)

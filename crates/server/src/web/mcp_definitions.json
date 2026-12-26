@@ -393,6 +393,10 @@
             ],
             "description": "grouped (the default with a filter): one entry per kind of request, counted. compact (the default without one): the newest requests without nulls or repeated values. rows: the full rows, as an array."
           },
+          "group_before_id": {
+            "type": "integer",
+            "description": "Tie-breaker returned in the next page arguments. Pass it back unchanged."
+          },
           "group": {
             "type": "string",
             "description": "An entry's group id from a grouped result (in its expand): list that entry's requests, newest first; next pages on."
@@ -1079,6 +1083,10 @@
             ],
             "description": "Logs and exceptions only for grouped (the default with a filter, without a cursor). compact (the default otherwise): records without nulls or repeated values. rows: the records as before."
           },
+          "group_before_id": {
+            "type": "integer",
+            "description": "Tie-breaker returned in the next page arguments. Pass it back unchanged."
+          },
           "group": {
             "type": "string",
             "description": "An entry's group id from a grouped result (in its expand): list that entry's records, newest first; meta.next pages on."
@@ -1159,6 +1167,10 @@
               "rows"
             ],
             "description": "Logs and exceptions only for grouped (the default with a filter, without a cursor). compact (the default otherwise): records without nulls or repeated values. rows: the records as before."
+          },
+          "group_before_id": {
+            "type": "integer",
+            "description": "Tie-breaker returned in the next page arguments. Pass it back unchanged."
           },
           "group": {
             "type": "string",

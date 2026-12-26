@@ -227,6 +227,16 @@ async fn the_client_commands_against_a_server_mounted_under_a_path() {
     assert!(err(&none).contains("cannot reach http://localhost:") && err(&none).contains("/monitoring/mcp (the default"), "{}", err(&none));
     assert!(err(&none).contains("railwatch login"), "{}", err(&none));
 
+    let insecure = run(a(&["login", "--url", "http://remote.invalid", "--token", "rwp_test"])).await;
+    assert!(!insecure.status.success() && err(&insecure).contains("HTTPS"), "{}", err(&insecure));
+    let redirect = axum::Router::new().route("/mcp", axum::routing::post(|| async { axum::response::Redirect::temporary("/other") }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, redirect).await.unwrap() });
+    let redirected = run(a(&["login", "--url", &url, "--token", "rwp_test"])).await;
+    assert!(!redirected.status.success() && err(&redirected).contains("redirect refused"), "{}", err(&redirected));
+    assert!(!home.join("config/railwatch/client.toml").exists());
+
     // No token: 401, with what to do.
     let anon = run(a(&["issues", "--url", &base])).await;
     assert_eq!(anon.status.code(), Some(1));

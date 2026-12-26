@@ -40,6 +40,10 @@ pub(super) fn failed(error: impl std::fmt::Display) -> laravel::Error {
     laravel::Error::msg(error.to_string())
 }
 
+fn deadman_error(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
+}
+
 fn now_secs() -> i64 {
     time::now_micros() / 1_000_000
 }
@@ -112,7 +116,7 @@ impl Worker {
         };
         self.last_ping.store(now, Ordering::Relaxed);
         if let Err(e) = http.get(target).send().await {
-            tracing::warn!(error = %e, "dead-man ping failed");
+            tracing::warn!(error = %deadman_error(e), "dead-man ping failed");
         }
         Ok(())
     }
@@ -342,6 +346,15 @@ pub async fn scheduler(control: Arc<Control>, bg: Background, tenants_dir: PathB
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn deadman_failures_omit_the_ping_url() {
+        let error = reqwest::Client::new().get("file:///private-path?key=private-query").send().await.unwrap_err();
+        assert!(error.url().is_some());
+        let sanitized = deadman_error(error);
+        assert!(sanitized.url().is_none());
+        assert!(!sanitized.to_string().contains("private"));
+    }
 
     fn control() -> Arc<Control> {
         Arc::new(Control::open(std::path::Path::new(":memory:")).unwrap())

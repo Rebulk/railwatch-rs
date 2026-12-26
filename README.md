@@ -34,7 +34,7 @@ ports 443/80 open (full guide: docs/SELF-HOST.md):
 ```sh
 curl -fsSL https://github.com/Rebulk/railwatch-rs/releases/latest/download/install.sh \
   | sudo sh -s -- --domain monitor.example.com --email you@example.com \
-                  --alert-slack https://hooks.slack.com/services/T.../B.../...
+                  --alert-slack-file /root/slack-url
 ```
 
 It downloads the static binary for the CPU (checksum-verified), creates a
@@ -57,9 +57,12 @@ docker exec -it railwatch railwatch setup
 
 Compose, upgrades and image verification: docs/SELF-HOST.md, "Docker".
 
-**Alerts are part of setup, on purpose.** Pass one of `--alert-webhook URL
-[--alert-webhook-secret S]`, `--alert-slack URL`, `--alert-email ADDR` (to
-`install.sh` or `railwatch setup`) and that destination gets `new_issue`,
+**Alerts during setup.** With `install.sh`, use `--alert-webhook URL`
+(with optional `--alert-webhook-secret-file PATH`), `--alert-slack-file PATH`
+or `--alert-email ADDR` (requires SMTP). When calling `railwatch setup`
+directly, replace `--alert-webhook-secret` and `--alert-slack` with the
+environment variables `RAILWATCH_SETUP_ALERT_WEBHOOK_SECRET` and
+`RAILWATCH_SETUP_ALERT_SLACK`. The destination gets `new_issue`,
 `regressed_issue`, `silent_environment` ("your app stopped reporting", 60 s
 without data by default) and `environment_recovered`. Without one, setup says
 nothing will alert you. Change them later in Settings > Integrations; "Send

@@ -151,10 +151,19 @@ impl Scanned {
 /// Folds every request matching `cond` (filter_query::requests), newest
 /// first, up to `cap`.
 pub fn scan(conn: &Connection, cond: &Cond, cap: usize, mut f: impl FnMut(&Row<'_>)) -> rusqlite::Result<Scanned> {
+    scan_inner(conn, cond, cap, false, |row, _| f(row))
+}
+
+/// Group pagination must break timestamp ties in a stable order.
+pub fn scan_page(conn: &Connection, cond: &Cond, cap: usize, f: impl FnMut(&Row<'_>, i64)) -> rusqlite::Result<Scanned> {
+    scan_inner(conn, cond, cap, true, f)
+}
+
+fn scan_inner(conn: &Connection, cond: &Cond, cap: usize, paged: bool, mut f: impl FnMut(&Row<'_>, i64)) -> rusqlite::Result<Scanned> {
     if cond.none {
         return Ok(Scanned { rows: 0, capped: false, cap });
     }
-    let sql = scan_sql(conn, cond, cap)?;
+    let sql = ordered_sql(conn, cond, cap, paged)?;
     let mut stmt = db::prepare(conn, &sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(cond.binds.iter()))?;
     let mut n = 0;
@@ -216,13 +225,18 @@ pub fn scan(conn: &Connection, cond: &Cond, cap: usize, mut f: impl FnMut(&Row<'
             redirect_to: text(19)?,
             response_size: int(20)?,
         };
-        f(&row);
+        f(&row, r.get(21)?);
     }
     Ok(Scanned { rows: n, capped: false, cap })
 }
 
 /// `scan`'s statement, newest first, `cap + 1` rows at most.
 pub fn scan_sql(conn: &Connection, cond: &Cond, cap: usize) -> rusqlite::Result<String> {
+    ordered_sql(conn, cond, cap, false)
+}
+
+fn ordered_sql(conn: &Connection, cond: &Cond, cap: usize, paged: bool) -> rusqlite::Result<String> {
+    let tie_break = if paged { ", executions.id DESC" } else { "" };
     // Every field below is in the request index (schema::ADDED_INDEXES): with
     // it a pass reads no row's `detail`. A route or text filter brought its
     // own plan.
@@ -235,8 +249,8 @@ pub fn scan_sql(conn: &Connection, cond: &Cond, cap: usize) -> rusqlite::Result<
     Ok(format!(
         "SELECT \"executions\".\"occurred_at\", \"executions\".\"execution_id\", \"executions\".\"name\", \"executions\".\"group_hash\", \
          \"executions\".\"method\", \"executions\".\"status\", \"executions\".\"duration\", \"executions\".\"user_ref\", \"executions\".\"app_tenant\", \
-         \"executions\".\"exception_preview\", {ip}, {ua}, {path}, {country}, {rl_type}, {halted}, {unpermitted}, {rl_name}, {keys}, {redirect}, {size} \
-         FROM {from} WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC LIMIT {limit}",
+         \"executions\".\"exception_preview\", {ip}, {ua}, {path}, {country}, {rl_type}, {halted}, {unpermitted}, {rl_name}, {keys}, {redirect}, {size}, executions.id \
+         FROM {from} WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC{tie_break} LIMIT {limit}",
         ip = d("$.ip"),
         ua = d("$.user_agent"),
         path = d("$.path"),

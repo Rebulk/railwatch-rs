@@ -17,6 +17,8 @@ use crate::rjson::{self, Value};
 const MAX_CAUSE_DEPTH: usize = 10;
 /// Maximum stack frames kept per exception record.
 const MAX_FRAMES: usize = 256;
+const MAX_LINES_PER_SIDE: usize = 10;
+const MAX_CONTEXT_LINES: usize = 1024; // surrounding source lines across the entire envelope
 /// Maximum breadcrumbs included in the serialized `context` JSON string.
 const MAX_BREADCRUMBS: usize = 50;
 /// Target ceiling for the serialized `context` string (column limit is 65,536).
@@ -106,6 +108,7 @@ pub fn parse_bytes(raw: &[u8], gzip: bool, received_at_secs: f64) -> Result<Pars
 
     let mut records = Vec::new();
     let mut skipped_items = 0usize;
+    let mut remaining_lines = MAX_CONTEXT_LINES;
     let mut item_count = 0usize;
 
     while pos < body.len() {
@@ -164,7 +167,7 @@ pub fn parse_bytes(raw: &[u8], gzip: bool, received_at_secs: f64) -> Result<Pars
                 return Err(EnvelopeError::Malformed("envelope header event_id does not match event payload event_id".into()));
             }
             let resolved_event_id = payload_event_id.or_else(|| header.event_id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-            let record = map_event(event_obj, &header, &resolved_event_id, received_at_secs)?;
+            let record = map_event(event_obj, &header, &resolved_event_id, received_at_secs, &mut remaining_lines)?;
             if response_event_id.is_none() {
                 response_event_id = Some(resolved_event_id);
             }
@@ -216,7 +219,7 @@ fn parse_envelope_header(obj: &JsonMap<String, JsonValue>) -> Result<EnvelopeHea
     let event_id = parse_event_id(obj, "invalid envelope header event_id")?;
     let sent_at = obj.get("sent_at").and_then(parse_timestamp);
     let sdk = obj.get("sdk").and_then(format_sdk);
-    let trace_id = obj.get("trace").and_then(|t| non_blank_str(t.get("trace_id")));
+    let trace_id = obj.get("trace").and_then(|t| t.get("trace_id")?.as_str()).filter(|s| is_valid_identifier(s)).map(str::to_owned);
     Ok(EnvelopeHeader { event_id, sent_at, sdk, trace_id })
 }
 
@@ -230,7 +233,13 @@ fn format_sdk(sdk: &JsonValue) -> Option<String> {
     Some(truncate_chars(&combined, 128))
 }
 
-fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, event_id: &str, received_at_secs: f64) -> Result<Value, EnvelopeError> {
+fn map_event(
+    event: &JsonMap<String, JsonValue>,
+    header: &EnvelopeHeader,
+    event_id: &str,
+    received_at_secs: f64,
+    remaining_lines: &mut usize,
+) -> Result<Value, EnvelopeError> {
     let timestamp = event.get("timestamp").and_then(parse_timestamp).or(header.sent_at).unwrap_or(received_at_secs);
     let deploy = non_blank_str(event.get("release"));
     let server = non_blank_str(event.get("server_name"));
@@ -242,10 +251,11 @@ fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, event_
     let trace_id = event
         .get("contexts")
         .and_then(|c| c.get("trace"))
-        .and_then(|t| non_blank_str(t.get("trace_id")))
+        .and_then(|t| t.get("trace_id")?.as_str())
+        .filter(|s| is_valid_identifier(s))
+        .map(str::to_owned)
         .or_else(|| header.trace_id.clone())
-        .or_else(|| tag_str(&tags, "trace_id"))
-        .filter(|s| is_valid_identifier(s));
+        .or_else(|| tag_str(&tags, "trace_id").filter(|s| is_valid_identifier(s)));
     let execution_preview = non_blank_str(event.get("transaction")).or_else(|| non_blank_str(event.get("culprit")));
 
     let exceptions = extract_exception_values(event);
@@ -264,7 +274,7 @@ fn map_event(event: &JsonMap<String, JsonValue>, header: &EnvelopeHeader, event_
     };
 
     let severity = normalize_severity(event.get("level").and_then(JsonValue::as_str));
-    let mapped_frames = map_frames(raw_frames);
+    let mapped_frames = map_frames(raw_frames, remaining_lines);
 
     // Culprit location: first in-app frame with a file, else first frame with a file, else event.culprit.
     let culprit_frame = mapped_frames.iter().find(|f| f.in_app && f.file.is_some()).or_else(|| mapped_frames.iter().find(|f| f.file.is_some()));
@@ -361,7 +371,7 @@ fn event_stacktrace_frames(event: &JsonMap<String, JsonValue>) -> Option<&Vec<Js
     chosen.get("stacktrace").and_then(|s| s.get("frames")).and_then(JsonValue::as_array)
 }
 
-fn map_frames(raw_frames: Option<&Vec<JsonValue>>) -> Vec<MappedFrame> {
+fn map_frames(raw_frames: Option<&Vec<JsonValue>>, remaining_lines: &mut usize) -> Vec<MappedFrame> {
     let Some(raw) = raw_frames else {
         return Vec::new();
     };
@@ -376,7 +386,7 @@ fn map_frames(raw_frames: Option<&Vec<JsonValue>>) -> Vec<MappedFrame> {
             let line = f.get("lineno").and_then(JsonValue::as_i64).filter(|&n| n >= 0);
             let function = non_blank_str(f.get("function")).or_else(|| non_blank_str(f.get("raw_function")));
             let in_app = f.get("in_app").and_then(JsonValue::as_bool).unwrap_or(true);
-            let code = build_frame_code(f, line);
+            let code = build_frame_code(f, line, remaining_lines);
 
             let mut h = rjson::Hash::new();
             h.insert(b"file".to_vec(), Value::from(file.clone()));
@@ -391,7 +401,7 @@ fn map_frames(raw_frames: Option<&Vec<JsonValue>>) -> Vec<MappedFrame> {
         .collect()
 }
 
-fn build_frame_code(frame: &JsonMap<String, JsonValue>, line: Option<i64>) -> Option<rjson::Hash> {
+fn build_frame_code(frame: &JsonMap<String, JsonValue>, line: Option<i64>, remaining: &mut usize) -> Option<rjson::Hash> {
     let lineno = line.filter(|&n| n > 0)?;
     let pre = frame.get("pre_context").and_then(JsonValue::as_array);
     let ctx = frame.get("context_line").and_then(JsonValue::as_str);
@@ -401,7 +411,10 @@ fn build_frame_code(frame: &JsonMap<String, JsonValue>, line: Option<i64>) -> Op
     }
     let mut code = rjson::Hash::new();
     if let Some(lines) = pre {
-        let count = lines.len() as i64;
+        let take = lines.len().min(MAX_LINES_PER_SIDE).min(*remaining);
+        *remaining -= take;
+        let lines = &lines[lines.len() - take..];
+        let count = take as i64;
         for (idx, item) in lines.iter().enumerate() {
             if let Some(s) = item.as_str() {
                 let n = lineno - (count - idx as i64);
@@ -415,9 +428,11 @@ fn build_frame_code(frame: &JsonMap<String, JsonValue>, line: Option<i64>) -> Op
         code.insert(lineno.to_string().into_bytes(), Value::from(s));
     }
     if let Some(lines) = post {
-        for (idx, item) in lines.iter().enumerate() {
+        let take = lines.len().min(MAX_LINES_PER_SIDE).min(*remaining);
+        *remaining -= take;
+        for (idx, item) in lines[..take].iter().enumerate() {
             if let Some(s) = item.as_str() {
-                let n = lineno + 1 + idx as i64;
+                let Some(n) = lineno.checked_add(1 + idx as i64) else { break };
                 code.insert(n.to_string().into_bytes(), Value::from(s));
             }
         }
@@ -834,6 +849,28 @@ mod tests {
         let mut e = GzEncoder::new(Vec::new(), flate2::Compression::default());
         e.write_all(data).unwrap();
         e.finish().unwrap()
+    }
+
+    #[test]
+    fn header_trace_is_bounded_before_mapping_events() {
+        for len in [36, 37] {
+            let h = serde_json::json!({"trace":{"trace_id":"a".repeat(len)}});
+            assert_eq!(parse_envelope_header(h.as_object().unwrap()).unwrap().trace_id.is_some(), len == 36);
+        }
+    }
+
+    #[test]
+    fn frame_context_keeps_nearest_lines_and_shares_the_envelope_budget() {
+        let frame = serde_json::json!({"lineno": 100, "pre_context": vec!["pre"; 50], "post_context": vec!["post"; 50], "context_line":"here"});
+        let mut remaining = MAX_CONTEXT_LINES;
+        let mapped = map_frames(Some(&vec![frame; MAX_FRAMES]), &mut remaining);
+        let Value::Hash(code) = mapped[0].value.get("code") else { panic!() };
+        assert_eq!(code.len(), 2 * MAX_LINES_PER_SIDE + 1);
+        assert_eq!(mapped[0].value.get("code").get("99"), &Value::from("pre"));
+        assert_eq!(mapped[0].value.get("code").get("101"), &Value::from("post"));
+        assert_eq!(remaining, 0);
+        let Value::Hash(code) = mapped.last().unwrap().value.get("code") else { panic!() };
+        assert_eq!(code.len(), 1);
     }
 
     #[test]

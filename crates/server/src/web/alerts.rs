@@ -10,7 +10,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{Path, RawQuery};
+use axum::extract::Path;
 use axum::response::Response;
 use laravel::db::{self, col};
 use laravel::routing::Router;
@@ -115,9 +115,9 @@ pub fn props(alerts: Vec<Value>, q: &str) -> Value {
     json!({"alerts": alerts, "q": q, "statuses": STATUSES})
 }
 
-async fn index(cx: Ctx, RawQuery(q): RawQuery) -> Response {
+async fn index(cx: Ctx, params: Params) -> Response {
     let account = guard!(require_account(&cx));
-    let q = Params::from_query(q.as_deref()).s("q");
+    let q = params.s("q");
     let admin = viewer_is_admin(&cx).await;
     match rows(account, None, &q, admin).await {
         Ok(alerts) => cx.render("alerts/index", props(alerts, &q), None).await,
