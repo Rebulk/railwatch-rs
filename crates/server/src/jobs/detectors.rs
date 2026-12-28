@@ -746,7 +746,53 @@ fn deploy_grace_end(deploys: &[i64], ts: i64) -> Option<i64> {
 
 fn resolve_missed(c: &Connection, issue: Option<&issue::Issue>, body: &str) -> Result<(), String> {
     let Some(i) = issue else { return Ok(()) };
-    let e = |e: rusqlite::Error| e.to_string();
-    issue::resolve(c, i, None).map_err(e)?;
-    issue::add_activity(c, i.id, "comment", crate::rhash! { "body" => body }).map_err(e)
+    c.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    // Read again under the write lock: somebody may have merged, ignored or
+    // resolved the issue since the scan found it open, and that stands.
+    let resolved = issue::find(c, i.id).and_then(|current| match current.filter(|now| now.status == "open") {
+        Some(now) => {
+            issue::resolve(c, &now, None)?;
+            issue::add_activity(c, now.id, "comment", crate::rhash! { "body" => body })
+        }
+        None => Ok(()),
+    });
+    match resolved {
+        Ok(()) => c.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scan reads the issue, then others write before it does: a merge or
+    /// an ignore in between must not be turned into "resolved".
+    #[test]
+    fn a_missed_task_is_resolved_only_while_it_is_still_open() {
+        let control = crate::control::Control::open(std::path::Path::new(":memory:")).unwrap();
+        let env = control.create("active", &"a".repeat(64), 30).unwrap().id;
+        let c = control.conn();
+        let (seen, _) = record(&c, env, "missed:nightly", "performance", "missed", None, 1_795_000_000, crate::rhash! {}).unwrap();
+        assert_eq!(seen.status, "open");
+        let state = || -> (String, i64) {
+            c.query_row(
+                "SELECT status, (SELECT COUNT(*) FROM issue_activities WHERE kind = 'comment' AND issue_id = issues.id) FROM issues WHERE id = ?",
+                [seen.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        for theirs in ["ignored", "merged"] {
+            c.execute("UPDATE issues SET status = ? WHERE id = ?", params![theirs, seen.id]).unwrap();
+            resolve_missed(&c, Some(&seen), "ran again").unwrap();
+            assert_eq!(state(), (theirs.to_string(), 0));
+        }
+        c.execute("UPDATE issues SET status = 'open' WHERE id = ?", [seen.id]).unwrap();
+        resolve_missed(&c, Some(&seen), "ran again").unwrap();
+        assert_eq!(state(), ("resolved".to_string(), 1));
+    }
 }

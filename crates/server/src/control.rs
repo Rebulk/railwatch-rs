@@ -257,8 +257,14 @@ impl Control {
     /// telemetry between its control reads and writes. `conn` is one lock
     /// for the whole server: held for such a read, it stopped sign-ins, MCP
     /// and `/up` for up to 95 seconds.
+    ///
+    /// It waits a minute for another writer, not five seconds: nobody is
+    /// waiting for it, and a scan that gives up between recording an issue
+    /// and firing its alert never fires it.
     pub fn own_conn(&self) -> rusqlite::Result<Connection> {
-        Self::connect(&self.path)
+        let conn = Self::connect(&self.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        Ok(conn)
     }
 
     /// One Laravel runtime per control database. Configure before starting
