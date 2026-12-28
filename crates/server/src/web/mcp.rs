@@ -37,6 +37,8 @@ use super::mcp_summary;
 /// call that answers a question the low-level tools take several to.
 #[path = "mcp_answers.rs"]
 mod answers;
+#[path = "mcp_audit.rs"]
+mod audit;
 #[path = "mcp_compact.rs"]
 mod compact;
 #[path = "mcp_compare.rs"]
@@ -735,6 +737,7 @@ impl Mcp<'_> {
             "recent_deploys" => self.recent_deploys(&a),
             "uptime" => self.uptime(&a),
             "list_alerts" => self.list_alerts(&a),
+            "list_audit_events" => self.list_audit_events(&a),
             "investigate_issue" => self.investigate_issue(&a),
             "explain_route" => self.explain_route(&a),
             "compare" => self.compare(&a),

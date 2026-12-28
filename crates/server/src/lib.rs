@@ -27,6 +27,7 @@ pub const SOURCE_URL: &str = match option_env!("RAILWATCH_SOURCE_URL") {
 
 pub mod active_record_encryption;
 pub mod alerts;
+pub mod audit;
 pub mod config;
 pub mod control;
 pub mod control_schema;

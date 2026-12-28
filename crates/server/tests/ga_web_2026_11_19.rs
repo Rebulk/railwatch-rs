@@ -1095,6 +1095,41 @@ fn an_integration_with_a_recipient_from_before_the_check_can_still_be_disabled()
     assert!(enabled());
 }
 
+/// The audit trail names the person and request behind a change made in the
+/// dashboard, on the paths that write through different helpers.
+#[test]
+fn the_audit_trail_names_who_changed_access_and_from_which_page() {
+    let s = start("audit-trail", "open", false);
+    let (_, _, _, password) = acme(&s);
+    let mut b = Browser::default();
+    b.sign_in(&s, "alice@acme.test", &password);
+    let last = |action: &str| -> (Option<String>, Option<String>, Option<String>, bool) {
+        s.control
+            .with(|x| {
+                x.query_row(
+                    "SELECT source, actor_email, request, ip_address IS NOT NULL FROM audit_events WHERE action = ? ORDER BY id DESC LIMIT 1",
+                    [action],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+            })
+            .unwrap()
+    };
+    let by = |email: Option<&str>, request: &str| (Some("railwatch".to_string()), email.map(String::from), Some(request.to_string()), true);
+    assert_eq!(last("session.created"), by(None, "POST /sign_in"), "nobody is signed in yet; the event's label is who signed in");
+    let alice = Some("alice@acme.test");
+    b.post(&s, "/settings/profile/generate_mcp_token", "restriction=&name=mine");
+    assert_eq!(last("api_token.created"), by(alice, "POST /settings/profile/generate_mcp_token"));
+    let token: i64 = one(&s, "SELECT max(id) FROM api_tokens", []);
+    b.send(&s, "DELETE", "/settings/profile/revoke_mcp_token", &format!("token_id={token}"));
+    assert_eq!(last("api_token.revoked"), by(alice, "DELETE /settings/profile/revoke_mcp_token"));
+    b.post(&s, "/settings/integrations", "kind=email&name=Ops&settings%5Bto%5D=ops%40acme.test");
+    assert_eq!(last("integration.created"), by(alice, "POST /settings/integrations"));
+    let session: i64 = one(&s, "SELECT max(id) FROM sessions", []);
+    b.send(&s, "DELETE", &format!("/sessions/{session}"), "");
+    assert_eq!(last("session.deleted"), by(alice, &format!("DELETE /sessions/{session}")));
+    assert_eq!(one::<i64>(&s, "SELECT count(*) FROM audit_events WHERE source IS NULL", []), 0, "nothing the server did looks like an outside write");
+}
+
 /// Through the trusted proxy a user may revoke or replace only tokens of
 /// the proxy's account (or an app in it), not one they made for another
 /// account; signed in natively they still manage all their tokens.

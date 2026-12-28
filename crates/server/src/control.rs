@@ -302,12 +302,24 @@ impl Control {
     }
 
     /// A write that may fail validation, in one IMMEDIATE transaction.
+    /// Changes to an audited table (audit.rs) go through here, never `with`:
+    /// this is where they get the name of whoever made them.
     pub fn tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> ModelResult<T>) -> ModelResult<T> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = crate::audit::last_id(&tx)?;
         let out = f(&tx)?;
+        crate::audit::stamp(&tx, before)?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// `tx` for a write to an audited table that has nothing to validate.
+    fn audited<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        self.tx(|tx| Ok(f(tx)?)).map_err(|e| match e {
+            ModelError::Sql(e) => e,
+            ModelError::Invalid(_) => unreachable!("nothing here validates"),
+        })
     }
 
     fn ingest_row(&self, r: &rusqlite::Row, month: &str) -> rusqlite::Result<Environment> {
@@ -379,7 +391,7 @@ impl Control {
 
     /// Mint or rotate the dedicated Sentry envelope DSN key for an environment.
     pub fn rotate_sentry_token(&self, environment_id: i64) -> rusqlite::Result<String> {
-        self.with(|c| rotate_sentry_token(c, environment_id))
+        self.audited(|c| rotate_sentry_token(c, environment_id))
     }
 
     /// Mint or rotate the dedicated Sentry envelope DSN key for an environment
@@ -539,7 +551,7 @@ impl Control {
             return Ok(None);
         }
         let Some(user) = found else { return Ok(None) };
-        self.with(|c| {
+        self.audited(|c| {
             // The connection was free while the password was checked: a
             // password change (or the user's deletion) in between ends
             // this sign-in, as it ends every other session.
@@ -736,20 +748,13 @@ pub(crate) fn create_environment_with_slug(tx: &Connection, application_id: i64,
 }
 
 /// Rotate only while the environment still belongs to this application and account.
-pub async fn rotate_token(account: i64, app: i64, id: i64) -> laravel::Result<Option<String>> {
-    use laravel::db;
-    let writer = db::connection("control_writes")?;
+pub fn rotate_token(tx: &Connection, account: i64, app: i64, id: i64) -> rusqlite::Result<Option<String>> {
     let token = new_token();
-    let hash = digest(&token);
-    let prefix = &token[..12];
-    let now = now_db();
-    let changed = db::query!(
-        writer,
-        "UPDATE environments SET token_digest = {hash}, token_prefix = {prefix}, updated_at = {now}
-         WHERE id = {id} AND application_id = {app} AND EXISTS (SELECT 1 FROM applications WHERE id = {app} AND account_id = {account})"
-    )
-    .update()
-    .await?;
+    let changed = tx.execute(
+        "UPDATE environments SET token_digest = ?1, token_prefix = ?2, updated_at = ?3
+         WHERE id = ?4 AND application_id = ?5 AND EXISTS (SELECT 1 FROM applications WHERE id = ?5 AND account_id = ?6)",
+        params![digest(&token), &token[..12], now_db(), id, app, account],
+    )?;
     Ok((changed == 1).then_some(token))
 }
 
@@ -940,11 +945,8 @@ pub fn find_user_by_email(c: &Connection, email: &str) -> rusqlite::Result<Optio
 /// and the account's address can change between them. A write by id alone
 /// then verified an address nobody had proved: a link for an address you
 /// own, replayed while you change the account to someone else's.
-pub async fn mark_email_verified(id: i64, email: &str) -> laravel::Result<bool> {
-    use laravel::db;
-    let writer = db::connection("control_writes")?;
-    let now = now_db();
-    Ok(db::query!(writer, "UPDATE users SET verified = 1, updated_at = {now} WHERE id = {id} AND email = {email}").update().await? == 1)
+pub fn mark_email_verified(tx: &Connection, id: i64, email: &str) -> rusqlite::Result<bool> {
+    Ok(tx.execute("UPDATE users SET verified = 1, updated_at = ? WHERE id = ? AND email = ?", params![now_db(), id, email])? == 1)
 }
 
 /// User.authenticate_by(email:, password:)
@@ -1311,12 +1313,12 @@ mod tests {
         // The link was checked against mine@example.com; then the account's
         // address changed before the write.
         c.with(|x| x.execute("UPDATE users SET email = 'theirs@example.com', verified = 0 WHERE id = ?", [id])).unwrap();
-        assert!(!c.application().scope(async || mark_email_verified(id, "mine@example.com").await).await.unwrap(), "the address the link proved is gone");
+        assert!(!c.tx(|tx| Ok(mark_email_verified(tx, id, "mine@example.com")?)).unwrap(), "the address the link proved is gone");
         assert!(!verified(&c), "theirs@example.com was never proved");
 
         // The same link while the address is still the one it proved.
         c.with(|x| x.execute("UPDATE users SET email = 'mine@example.com' WHERE id = ?", [id])).unwrap();
-        assert!(c.application().scope(async || mark_email_verified(id, "mine@example.com").await).await.unwrap());
+        assert!(c.tx(|tx| Ok(mark_email_verified(tx, id, "mine@example.com")?)).unwrap());
         assert!(verified(&c));
         let _ = std::fs::remove_dir_all(&dir);
     }

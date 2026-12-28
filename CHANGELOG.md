@@ -7,6 +7,11 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- Railwatch keeps an audit trail of who changed access to it: sign-ins, API
+  tokens, members, invitations, integrations and ingest tokens, with the
+  person, address, request and time. Changes written straight to the
+  database are recorded too, and marked. Read it with the
+  `list_audit_events` MCP tool. It starts with this release.
 - Railwatch now runs its dashboard, APIs, ingest routes and background
   jobs in one Laravel Rust application with Inertia 3. Existing databases,
   cookies, tokens, SDKs and Action Cable clients continue to work.
