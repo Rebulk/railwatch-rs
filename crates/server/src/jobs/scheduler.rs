@@ -212,7 +212,8 @@ impl Maintenance {
                         env: id,
                         slug,
                         f: Box::new(move |read, _write| {
-                            if let Err(err) = (scan.run)(&control.conn(), read, id, now) {
+                            let found = control.own_conn().map_err(|e| e.to_string()).and_then(|own| (scan.run)(&own, read, id, now));
+                            if let Err(err) = found {
                                 tracing::error!(task = scan.name, environment = id, error = %err, "detector failed");
                             }
                         }),
@@ -392,6 +393,31 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(TenantWork::RecomputeSessions {env, buckets: periods, retention_floor, ..})
             if env == active && periods == buckets && retention_floor == buckets[0] - 30 * 86_400));
         assert!(rx.try_recv().is_err(), "a paused environment was scheduled for rollups");
+    }
+
+    /// The control connection is one lock for the whole server. A scan that
+    /// held it while reading telemetry stopped everything else meanwhile.
+    #[tokio::test]
+    async fn a_scan_runs_while_the_control_connection_is_in_use() {
+        let dir = std::env::temp_dir().join(format!("rw-scan-own-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Arc::new(Control::open(&dir.join("control.sqlite3")).unwrap());
+        c.create("active", &"a".repeat(64), 30).unwrap();
+        c.conn().execute("UPDATE environments SET last_seen_at = ?", [crate::control::now_db()]).unwrap();
+        let (_worker, rx) = attach(&c).await;
+        c.application().tick("scheduled_task_check").await.unwrap();
+        let Ok(TenantWork::With { f, .. }) = rx.try_recv() else { panic!("expected the scan") };
+        let in_use = c.conn();
+        let (done, finished) = mpsc::channel();
+        let file = dir.join("tenant.sqlite3");
+        std::thread::spawn(move || {
+            let (read, write) = (crate::tenants::open_tenant(&file).unwrap(), crate::tenants::open_tenant(&file).unwrap());
+            f(&read, &write);
+            done.send(()).unwrap();
+        });
+        assert!(finished.recv_timeout(Duration::from_secs(20)).is_ok(), "the scan waited for the shared connection");
+        drop(in_use);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
