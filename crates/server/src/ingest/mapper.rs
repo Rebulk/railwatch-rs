@@ -886,8 +886,49 @@ fn sanitize_json(value: Value) -> Value {
     }
 }
 
-/// `value.scrub.delete(CONTROL_RANGE)`, skipped when nothing needs it.
+/// `value.scrub.delete(CONTROL_RANGE)`, skipped when nothing needs it, then
+/// `mask_signed_segments`.
 pub fn sanitize_string(s: &[u8]) -> Vec<u8> {
+    mask_signed_segments(strip_control(s))
+}
+
+/// Replaces every path segment that is a Rails signed value
+/// (`<base64>--<hex digest>`: an Active Storage file link, a signed id) with
+/// `[FILTERED]`, in a path, a URL or free text. Such a link works for whoever
+/// reads it here. The gem filters them by the name of the matched route's
+/// segment; this covers what that cannot see: a path only a catch-all route
+/// matched, an older gem, another client.
+fn mask_signed_segments(s: Vec<u8>) -> Vec<u8> {
+    // The shortest digest is SHA-1's; the value before it is never this short.
+    const MIN_DIGEST: usize = 40;
+    const MIN_VALUE: usize = 16;
+    if s.len() < MIN_VALUE + MIN_DIGEST || !s.windows(2).any(|w| w == b"--") {
+        return s;
+    }
+    let token = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'%');
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+        if s[i - 1] != b'/' {
+            continue;
+        }
+        let len = s[i..].iter().take_while(|b| token(b)).count();
+        let segment = &s[i..i + len];
+        let digest = segment.iter().rev().take_while(|b| b.is_ascii_hexdigit()).count();
+        let value = &segment[..len - digest];
+        if digest >= MIN_DIGEST && value.ends_with(b"--") && value.len() >= MIN_VALUE + 2 {
+            out.extend_from_slice(b"[FILTERED]");
+        } else {
+            out.extend_from_slice(segment);
+        }
+        i += len;
+    }
+    out
+}
+
+fn strip_control(s: &[u8]) -> Vec<u8> {
     let control = |b: &u8| matches!(*b, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F);
     let valid = ruby::valid_utf8(s);
     if valid && !s.iter().any(control) {
@@ -919,6 +960,35 @@ pub fn timestamp_string(value: &Value) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_file_links_are_never_stored() {
+        let digest = "0123456789abcdef".repeat(4);
+        let signed = format!("eyJfcmFpbHMiOnsiZGF0YSI6MX19--{digest}");
+        let path = format!("/rails/active_storage/blobs/redirect/{signed}/report.pdf");
+        let rec = serde_json::json!({
+            "v": 1, "t": "request", "timestamp": 1_795_000_000.5, "trace_id": "t1", "execution_id": "e1", "method": "GET", "route": "/*path",
+            "path": path, "url": format!("https://app.example.com{path}"), "headers": {"Referer": format!("https://app.example.com{path}")},
+        });
+        let mapped = row_for(&rjson::parse(rec.to_string().as_bytes()).unwrap(), &mut vec![]).unwrap().unwrap();
+        let row = format!("{:?}", mapped.row);
+        assert!(!row.contains(&digest) && !row.contains("eyJfcmFpbHMi"), "{row}");
+        assert!(row.contains("/rails/active_storage/blobs/redirect/[FILTERED]/report.pdf"), "{row}");
+
+        let mask = |s: &str| String::from_utf8(sanitize_string(s.as_bytes())).unwrap();
+        assert_eq!(mask(&format!("Started GET \"/f/{signed}\" for x, then /g/{signed}.json")), "Started GET \"/f/[FILTERED]\" for x, then /g/[FILTERED].json");
+        assert_eq!(mask(&format!("/f/eyJfcmFpbHMiOnsiZGF0YSI6MX19%3D%3D--{}", &digest[..40])), "/f/[FILTERED]", "percent-encoded, SHA-1");
+        // Nothing else that has two dashes or a long digest.
+        for kept in [
+            format!("/assets/application-{digest}.js"),
+            format!("/commits/{}", &digest[..40]),
+            format!("/a--{digest}"),
+            "/posts/a-long-title--with-two-dashes-in-the-middle-of-it-and-more".to_string(),
+            format!("SELECT 1 -- {digest}"),
+        ] {
+            assert_eq!(mask(&kept), kept);
+        }
+    }
 
     #[test]
     fn timestamp_string_matches_ruby() {

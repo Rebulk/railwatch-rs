@@ -17,6 +17,12 @@ tag is a release candidate (marked pre-release, not "latest", so
   cookies, tokens, SDKs and Action Cable clients continue to work.
 - The dashboard batches application and environment reads. Scheduled
   detector scans select eligible environments in one query.
+- Security: `/mcp` and `/api/v1` refuse a request without a valid token
+  before reading its body, and `/api/v1` refuses an address after 300 such
+  requests a minute, as `/mcp` does. Per-address limits count an IPv6 /64 as
+  one client.
+- Security: Rails signed values in a path (`<value>--<digest>`, as in Active
+  Storage file links) are stored as `[FILTERED]`, whichever client sent them.
 - Backups and restores stream through Laravel storage. Compressed objects
   of 8 MiB or more use multipart uploads. Check the bucket permissions and
   prefix requirements in [Self-hosting](docs/SELF-HOST.md) before upgrading.

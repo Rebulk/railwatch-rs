@@ -2029,7 +2029,8 @@ fn multipart_requests_keep_the_api_and_mcp_body_errors() {
     let fx = fx();
     let headers = [("Content-Type".to_owned(), "multipart/form-data; boundary=test".to_owned())];
     let body = vec![b'x'; 17 << 20];
-    for path in ["/api/v1/me", "/mcp"] {
+    let headers = [headers, [("Authorization".to_owned(), format!("Bearer {}", fx.tokens[0].1))]].concat();
+    for path in ["/api/v1/issues/1/comments", "/mcp"] {
         let response = raw(fx.s.addr, "POST", path, &headers, &body);
         assert_eq!(response.status, 413);
         assert_eq!(response.json(), json!({"error":"body too large"}));

@@ -86,8 +86,8 @@ mod tests {
     use crate::control::{create_account, insert_membership, insert_user, issue_api_token, test_password};
     use serde_json::json;
 
-    /// 2026-12-15: four tokens were inserted with sqlite3 on the host, and it
-    /// took server logs and git history to work out where they came from.
+    /// A row written with the sqlite3 command never passes through the app, so
+    /// only the trigger sees it.
     #[test]
     fn a_token_written_straight_to_the_database_is_told_apart_from_one_made_in_the_app() {
         let f = seeded("audit-outside");
@@ -99,8 +99,8 @@ mod tests {
         rusqlite::Connection::open(path)
             .unwrap()
             .execute_batch(
-                "INSERT INTO api_tokens (user_id, name, scopes, account_id, token_digest, created_at, updated_at) VALUES (1, 'warren-space', '[\"mcp\", \"read\"]', 1, 'top-secret-digest', 'x', 'x');
-                 UPDATE api_tokens SET revoked_at = 'x' WHERE name = 'warren-space';",
+                "INSERT INTO api_tokens (user_id, name, scopes, account_id, token_digest, created_at, updated_at) VALUES (1, 'by-hand', '[\"mcp\", \"read\"]', 1, 'top-secret-digest', 'x', 'x');
+                 UPDATE api_tokens SET revoked_at = 'x' WHERE name = 'by-hand';",
             )
             .unwrap();
         // A later write through the app must not claim the outside rows.
@@ -117,8 +117,8 @@ mod tests {
             seen[..4],
             [
                 ("later", "api_token.created", "railwatch"),
-                ("warren-space", "api_token.revoked", "outside_railwatch"),
-                ("warren-space", "api_token.created", "outside_railwatch"),
+                ("by-hand", "api_token.revoked", "outside_railwatch"),
+                ("by-hand", "api_token.created", "outside_railwatch"),
                 ("in-app", "api_token.created", "railwatch"),
             ]
         );

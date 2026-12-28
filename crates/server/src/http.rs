@@ -341,7 +341,7 @@ async fn dispatch(state: Arc<AppState>, req: Request, action: Option<Action>, is
     // that fail to authenticate (no route, no or a wrong token) count, so
     // tenants sharing an egress address (a PaaS, CI, a NAT) never use up
     // each other's; authenticated ones count per environment below.
-    let ip = client_ip(&state, &req);
+    let ip = crate::rate_limit::network(client_ip(&state, &req));
     if state.ip_limit.full(&ip) {
         return rate_limited();
     }

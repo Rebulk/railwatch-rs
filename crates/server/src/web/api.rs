@@ -7,8 +7,8 @@
 //! application restriction, and a miss is 404 `{"error":"not found"}`.
 //!
 //! Per request, in Rails' order: route (an unrouted path is Rails'
-//! exceptions app: 404 page) -> body parse (malformed JSON: 400 page) ->
-//! authenticate (401) -> scope (403) -> record_use! -> rate limit (600 a
+//! exceptions app: 404 page) -> authenticate (401, before the body is read)
+//! -> body parse (malformed JSON: 400 page) -> scope (403) -> record_use! -> rate limit (600 a
 //! minute per user, 429) -> the action's own before_actions -> action.
 //! Responses get Rack::ETag's weak ETag and Cache-Control, a matching
 //! If-None-Match becomes 304 (Rack::ConditionalGet), HEAD drops the body.
@@ -84,6 +84,7 @@ pub fn routes(router: &mut Router) {
 }
 
 async fn handle(state: Arc<WebState>, req: Request, endpoint: Option<&Endpoint>) -> Response {
+    let ip = crate::rate_limit::network(state.client_ip(&req));
     let (mut parts, body) = req.into_parts();
     if let Some(raw) = parts.extensions.remove::<RawApiUri>() {
         parts.uri = raw.0;
@@ -92,15 +93,26 @@ async fn handle(state: Arc<WebState>, req: Request, endpoint: Option<&Endpoint>)
         Ok(p) => p,
         Err(refused) => return render(&parts.method, &parts.headers, StatusCode::FORBIDDEN, &refused).into_response(),
     };
-    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
-        return (StatusCode::PAYLOAD_TOO_LARGE, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], r#"{"error":"body too large"}"#).into_response();
-    };
     let Some(routed) = route(&parts.method, parts.uri.path(), endpoint) else {
         return error_page(StatusCode::NOT_FOUND, &parts.headers, route_format(parts.uri.path()), false).into_response();
     };
+    // Only requests that do not authenticate count toward the address, as on
+    // /mcp and /ingest: clients behind one address keep their own limits.
+    if state.api_preauth_limit.full(&ip) {
+        return render(&parts.method, &parts.headers, StatusCode::TOO_MANY_REQUESTS, &json!({"error": "rate limit exceeded"})).into_response();
+    }
     let now = crate::time::now_micros();
     let mut request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
     let token = super::mcp::TokenGuard { now, proxied }.user(&mut request).await;
+    // Refused before the body is read: a stranger must not make the server
+    // hold 4 MiB per connection.
+    if matches!(token, Ok(None)) {
+        state.api_preauth_limit.exceeded(&ip);
+        return render(request.method(), request.headers(), StatusCode::UNAUTHORIZED, &json!({"error": "unauthorized"})).into_response();
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], r#"{"error":"body too large"}"#).into_response();
+    };
     let (parts, _) = request.into_http().into_parts();
     let req = ApiRequest {
         method: parts.method,
