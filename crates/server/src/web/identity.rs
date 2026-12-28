@@ -111,16 +111,15 @@ impl RequestGuard for BrowserGuard {
     }
 }
 
-#[laravel::model::model(table = "sessions", connection = "control_writes")]
+#[laravel::model::model(table = "sessions")]
 struct SessionToken {
     id: i64,
-    user_id: i64,
     #[serde(skip)]
     token: Option<String>,
 }
 
-pub(super) async fn revoke_session(id: i64, user: i64) -> laravel::Result<u64> {
-    SessionToken::query().filter(SessionToken::id.eq(id) & SessionToken::user_id.eq(user)).delete().await
+pub(super) fn revoke_session(tx: &rusqlite::Connection, id: i64, user: i64) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", [id, user])
 }
 
 pub(super) async fn session_cookie(id: i64) -> laravel::Result<Option<String>> {
@@ -163,8 +162,8 @@ mod tests {
                     .unwrap();
                 assert!(current.user(&mut request).await.unwrap().is_none());
                 assert!(bare.user(&mut request).await.unwrap().is_some());
-                assert_eq!(revoke_session(id, identity.user.id + 1).await.unwrap(), 0);
-                assert_eq!(revoke_session(id, identity.user.id).await.unwrap(), 1);
+                assert_eq!(control.tx(|tx| Ok(revoke_session(tx, id, identity.user.id + 1)?)).unwrap(), 0);
+                assert_eq!(control.tx(|tx| Ok(revoke_session(tx, id, identity.user.id)?)).unwrap(), 1);
                 assert!(control.with(|tx| control::session_cookie(tx, id)).unwrap().is_none());
                 assert!(bare.user(&mut request).await.unwrap().is_none());
                 assert!(session_cookie(id).await.unwrap().is_none());

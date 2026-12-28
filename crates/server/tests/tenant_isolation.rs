@@ -1293,6 +1293,9 @@ const EXCLUSIVE: [&str; 3] = ["session_id", "execution_id", "user"];
 /// comes back (a filter could hide a leak). Required ones get a value from
 /// the schema's enum.
 const FILTER_ARGS: &[&str] = &[
+    "action",
+    "before_id",
+    "outside_only",
     "window",
     "sort",
     "dir",

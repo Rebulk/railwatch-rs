@@ -49,6 +49,9 @@
 //!     native ingest token (`rw_...`) so browser-visible DSN keys never grant
 //!     deploy, Kamal, or source-map write access.
 //! 11. `uptime_retries`: existing monitors keep single-attempt checks.
+//! 12. `audit_events`: Rust-only. Every change to who can get in, written by
+//!     triggers and attributed by `Control::tx` (audit.rs). A migration that
+//!     rebuilds an audited table must create its triggers again.
 
 pub mod issues;
 
@@ -77,7 +80,12 @@ pub const MIGRATIONS: &[(&str, Step)] = &[
     ("20261121000010_security_watcher", security_watcher),
     ("20261206000001_environment_sentry_token", environment_sentry_token),
     ("20261216000001_uptime_retries", uptime_retries),
+    ("20261228000001_audit_events", audit_events),
 ];
+
+fn audit_events(tx: &Transaction) -> rusqlite::Result<()> {
+    crate::audit::create(tx)
+}
 
 fn uptime_retries(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE uptime_monitors ADD COLUMN retry_failures INTEGER NOT NULL DEFAULT 0")
@@ -474,7 +482,8 @@ mod tests {
                     "20261121000001_session_token",
                     "20261121000010_security_watcher",
                     "20261206000001_environment_sentry_token",
-                    "20261216000001_uptime_retries"
+                    "20261216000001_uptime_retries",
+                    "20261228000001_audit_events"
                 ]
             );
             let ceiling: Option<String> = c.query_row("SELECT role_ceiling FROM api_tokens LIMIT 1", [], |r| r.get(0)).optional().unwrap().flatten();

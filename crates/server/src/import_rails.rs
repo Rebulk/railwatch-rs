@@ -152,6 +152,7 @@ fn copy(c: &mut Connection, snapshot: &Path, telemetry_dir: &Path, target_tenant
 
     let tx = c.transaction().map_err(|e| e.to_string())?;
     tx.execute_batch("PRAGMA defer_foreign_keys = on").map_err(|e| e.to_string())?;
+    let audited = crate::audit::last_id(&tx).map_err(|e| e.to_string())?;
     for table in ORDER {
         if !target_tables.iter().any(|t| t == table) {
             if source_tables.iter().any(|t| t == table) {
@@ -187,6 +188,7 @@ fn copy(c: &mut Connection, snapshot: &Path, telemetry_dir: &Path, target_tenant
     if target_tables.iter().any(|t| t == "integrations") {
         convert_secrets(&tx, secrets, &mut report)?;
     }
+    crate::audit::stamp(&tx, audited).map_err(|e| e.to_string())?;
     let fk: Vec<String> = tx
         .prepare("PRAGMA main.foreign_key_check")
         .and_then(|mut s| s.query_map([], |r| Ok(format!("{}#{}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect())

@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use laravel::db;
 use laravel::routing::Router;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::WebState;
@@ -391,7 +391,7 @@ async fn session_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
         return not_found();
     }
     let user = cx.user_id();
-    let deleted = super::identity::revoke_session(id, user).await;
+    let deleted = cx.state.db(move |c| c.tx(|tx| Ok(super::identity::revoke_session(tx, id, user)?))).await;
     match deleted {
         Ok(0) => not_found(),
         Ok(_) => {
@@ -515,7 +515,7 @@ async fn email_verification_show(cx: Ctx, p: Params) -> Response {
     // The link proves ONE address; the write names it (mark_email_verified),
     // because the account's address can change between the check and here.
     let verified = match proven {
-        Some((id, email)) => control::mark_email_verified(id, &email).await.unwrap_or(false),
+        Some((id, email)) => cx.state.db(move |c| c.tx(|tx| Ok(control::mark_email_verified(tx, id, &email)?))).await.unwrap_or(false),
         None => false,
     };
     if verified {
@@ -552,19 +552,18 @@ async fn password_reset_edit(cx: Ctx, p: Params) -> Response {
 }
 
 /// Claim the cooldown and read the current password binding atomically.
-async fn claim_password_reset(email: &str) -> laravel::Result<Option<(i64, String, String)>> {
-    let writer = db::connection("control_writes")?;
+fn claim_password_reset(tx: &Connection, email: &str) -> rusqlite::Result<Option<(i64, String, String)>> {
     let now = crate::time::now_micros();
     let cutoff = crate::time::quoted_date_micros(now - 600_000_000);
     let sent = crate::time::quoted_date_micros(now);
-    db::query!(
-        writer,
-        "UPDATE users SET password_reset_sent_at = {sent}
-         WHERE email = {email} AND (password_reset_sent_at IS NULL OR password_reset_sent_at <= {cutoff})
-         RETURNING id, email, password_digest"
+    tx.query_row(
+        "UPDATE users SET password_reset_sent_at = ?1
+         WHERE email = ?2 AND (password_reset_sent_at IS NULL OR password_reset_sent_at <= ?3)
+         RETURNING id, email, password_digest",
+        params![sent, email, cutoff],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
-    .select_one_as()
-    .await
+    .optional()
 }
 
 /// Always the same answer: whether the address exists is not for a
@@ -575,7 +574,7 @@ async fn claim_password_reset(email: &str) -> laravel::Result<Option<(i64, Strin
 async fn password_reset_create(cx: Ctx, p: Params) -> Response {
     guard!(rate_limited(&cx, &cx.state.email_limit, "/identity/password_reset/new", "Too many password reset requests. Try again later."));
     let email = control::normalize_email(&p.s("email"));
-    let claimed = claim_password_reset(&email).await;
+    let claimed = cx.state.db(move |c| c.tx(|tx| Ok(claim_password_reset(tx, &email)?))).await;
     match claimed {
         Ok(Some((id, email, digest))) => {
             let sid = signed_token(&cx, "password_reset", id, &reset_bind(&digest, &email), 20 * 60);
@@ -1356,7 +1355,7 @@ async fn environment_destroy(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Resp
 
 async fn environment_rotate_token(cx: Ctx, Path((app, id)): Path<(i64, i64)>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    match control::rotate_token(account, app, id).await {
+    match cx.state.db(move |c| c.tx(|tx| Ok(control::rotate_token(tx, account, app, id)?))).await {
         Ok(None) => not_found(),
         Ok(Some(token)) => cx.redirect(
             Redirect::to(format!("/apps/{app}"))
@@ -1642,9 +1641,8 @@ async fn profile_revoke_token(cx: Ctx, p: Params) -> Response {
     let uid = cx.user_id();
     let Some(id) = p.i64("token_id") else { return not_found() };
     let pinned = cx.current.is_proxied().then(|| cx.current.account.as_ref().map(|a| a.id).unwrap_or(0));
-    let writer = guard!(db::connection("control_writes").map_err(internal));
     let sql = concat!("UPDATE api_tokens SET revoked_at = ?4, updated_at = ?4 WHERE id = ?1 AND user_id = ?2 AND ", token_in_bound!());
-    match writer.query(sql).bind(id).bind(uid).bind(pinned).bind(now_db()).update().await {
+    match cx.state.db(move |c| c.tx(|tx| Ok(tx.execute(sql, params![id, uid, pinned, now_db()])?))).await {
         Ok(0) => not_found(),
         Ok(_) => cx.redirect(Redirect::to("/settings/profile").notice("API token revoked.")),
         Err(e) => internal(e),
@@ -1925,15 +1923,9 @@ async fn members_transfer(cx: Ctx, Path(id): Path<i64>) -> Response {
     }
 }
 
-#[laravel::model::model(table = "invitations", connection = "control_writes")]
-struct Invitation {
-    id: i64,
-    account_id: i64,
-}
-
 async fn invitation_destroy(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
-    match Invitation::query().filter(Invitation::id.eq(id) & Invitation::account_id.eq(account)).delete().await {
+    match cx.state.db(move |c| c.tx(|tx| Ok(tx.execute("DELETE FROM invitations WHERE id = ? AND account_id = ?", params![id, account])?))).await {
         Ok(0) => not_found(),
         Ok(_) => cx.redirect(Redirect::to("/settings/members").notice("Invitation withdrawn")),
         Err(e) => internal(e),
@@ -1945,19 +1937,26 @@ async fn invitation_resend(cx: Ctx, Path(id): Path<i64>) -> Response {
     let account = guard!(require_admin(&cx).await);
     guard!(invitations_limited(&cx, account));
     let token = control::base58(32);
-    let writer = guard!(db::connection("control_writes").map_err(internal));
     let digest = control::digest(&token);
     let now = now_db();
     let expires = crate::time::quoted_date_micros(crate::time::now_micros() + 7 * 86_400_000_000);
     // Only send mail for a still-pending invitation whose token we rotated.
-    let r = db::query!(
-        writer,
-        "UPDATE invitations SET token_digest = {digest}, expires_at = {expires}, updated_at = {now}
-         WHERE id = {id} AND account_id = {account} AND accepted_at IS NULL AND expires_at > {now}
-         RETURNING email"
-    )
-    .scalar::<String>()
-    .await;
+    let r = cx
+        .state
+        .db(move |c| {
+            c.tx(|tx| {
+                Ok(tx
+                    .query_row(
+                        "UPDATE invitations SET token_digest = ?1, expires_at = ?2, updated_at = ?3
+                         WHERE id = ?4 AND account_id = ?5 AND accepted_at IS NULL AND expires_at > ?3
+                         RETURNING email",
+                        params![digest, expires, now, id, account],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+        })
+        .await;
     match r {
         Ok(Some(email)) => {
             let inviter = cx.current.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
@@ -1989,18 +1988,20 @@ mod tests {
                 Ok((user, account, app, control::create_environment_with_slug(tx, app, "production")?))
             })
             .unwrap();
+        let claim = |email: &str| c.tx(|tx| Ok(claim_password_reset(tx, email)?)).unwrap();
+        let rotate = |account, app| c.tx(|tx| Ok(control::rotate_token(tx, account, app, env)?)).unwrap();
         c.application()
             .scope(async || {
-                assert!(claim_password_reset("missing@example.test").await.unwrap().is_none());
-                let (one, two) = tokio::try_join!(claim_password_reset(email), claim_password_reset(email)).unwrap();
+                assert!(claim("missing@example.test").is_none());
+                let (one, two) = (claim(email), claim(email));
                 let claims: Vec<_> = [one, two].into_iter().flatten().collect();
                 assert_eq!(claims.len(), 1);
                 assert_eq!(claims[0].0, user);
                 assert_eq!(claims[0].1, email);
-                assert!(control::rotate_token(account + 1, app, env).await.unwrap().is_none());
-                assert!(control::rotate_token(account, app + 1, env).await.unwrap().is_none());
+                assert!(rotate(account + 1, app).is_none());
+                assert!(rotate(account, app + 1).is_none());
                 assert_eq!(c.authenticate(&token).unwrap().unwrap().slug, slug);
-                let rotated = control::rotate_token(account, app, env).await.unwrap().unwrap();
+                let rotated = rotate(account, app).unwrap();
                 assert!(c.authenticate(&token).unwrap().is_none());
                 assert_eq!(c.authenticate(&rotated).unwrap().unwrap().id, env);
             })

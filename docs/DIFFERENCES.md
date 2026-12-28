@@ -1059,6 +1059,9 @@ AmbiguousIdentifier (the baseline has one account; the SQL is Rails'
     search_logs and search_telemetry cases are EXPECTED unless they pass
     `shape: "rows"`; tool descriptions changed (EXPECTED in `tools/list`).
 
+13. **Audit trail** (2026-12-28): Rust-only table `audit_events` and tool
+    `list_audit_events` (audit.rs), EXPECTED in `tools/list`.
+
 # Detectors diff (`bench/diff/detectors/`, 2026-10-15)
 
 What `run.sh` found and fixed in the ports (each was a Rust difference,

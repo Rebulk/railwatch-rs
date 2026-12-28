@@ -258,7 +258,14 @@ async fn middleware(state: Arc<WebState>, mut request: Request, next: Next) -> R
     req.extensions_mut().insert(session.clone());
     req.extensions_mut().insert(outgoing.clone());
 
-    let mut res = next.run(Request::from_http(req)).await;
+    let actor = crate::audit::Actor {
+        user_id: current.user.as_ref().map(|u| u.id),
+        email: current.user.as_ref().map(|u| u.email.clone()),
+        session_id: current.session.as_ref().map(|s| s.id),
+        // The address and route, from the layer outside this one.
+        ..crate::audit::current().unwrap_or_default()
+    };
+    let mut res = crate::audit::scope(actor, next.run(Request::from_http(req))).await;
 
     let secure = state.config.secure_cookies();
     let o = std::mem::take(&mut *outgoing.0.lock().unwrap());

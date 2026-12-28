@@ -1095,6 +1095,74 @@ fn an_integration_with_a_recipient_from_before_the_check_can_still_be_disabled()
     assert!(enabled());
 }
 
+/// The audit trail names the person and request behind a change made in the
+/// dashboard, on the paths that write through different helpers.
+#[test]
+fn the_audit_trail_names_who_changed_access_and_from_which_page() {
+    let s = start("audit-trail", "open", false);
+    let (_, _, _, password) = acme(&s);
+    let mut b = Browser::default();
+    b.sign_in(&s, "alice@acme.test", &password);
+    let last = |action: &str| -> (Option<String>, Option<String>, Option<String>, bool) {
+        s.control
+            .with(|x| {
+                x.query_row(
+                    "SELECT source, actor_email, request, ip_address IS NOT NULL FROM audit_events WHERE action = ? ORDER BY id DESC LIMIT 1",
+                    [action],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+            })
+            .unwrap()
+    };
+    let by = |email: Option<&str>, request: &str| (Some("railwatch".to_string()), email.map(String::from), Some(request.to_string()), true);
+    assert_eq!(last("session.created"), by(None, "POST /sign_in"), "nobody is signed in yet; the event's label is who signed in");
+    let alice = Some("alice@acme.test");
+    b.post(&s, "/settings/profile/generate_mcp_token", "restriction=&name=mine");
+    assert_eq!(last("api_token.created"), by(alice, "POST /settings/profile/generate_mcp_token"));
+    let token: i64 = one(&s, "SELECT max(id) FROM api_tokens", []);
+    b.send(&s, "DELETE", "/settings/profile/revoke_mcp_token", &format!("token_id={token}"));
+    assert_eq!(last("api_token.revoked"), by(alice, "DELETE /settings/profile/revoke_mcp_token"));
+    b.post(&s, "/settings/integrations", "kind=email&name=Ops&settings%5Bto%5D=ops%40acme.test");
+    assert_eq!(last("integration.created"), by(alice, "POST /settings/integrations"));
+    let session: i64 = one(&s, "SELECT max(id) FROM sessions", []);
+    b.send(&s, "DELETE", &format!("/sessions/{session}"), "");
+    assert_eq!(last("session.deleted"), by(alice, &format!("DELETE /sessions/{session}")));
+    assert_eq!(one::<i64>(&s, "SELECT count(*) FROM audit_events WHERE source IS NULL", []), 0, "nothing the server did looks like an outside write");
+}
+
+/// Resolving a proxied request creates the user before any handler runs; the
+/// trail still says who came, from where. An invitation link's token is a
+/// credential and is not kept.
+#[test]
+fn the_audit_trail_covers_proxied_users_and_hides_invitation_tokens() {
+    let s = start("audit-proxy", "open", true);
+    let (host, _, _, password) = proxy_fixture(&s);
+    let mut b = Browser::proxied("New.Person@app.test", "member");
+    assert_eq!(b.get(&s, "/dashboard").status, 200);
+    for action in ["user.created", "member.created", "session.created"] {
+        let row = s
+            .control
+            .with(|x| {
+                x.query_row(
+                    "SELECT source, actor_email, request, ip_address IS NOT NULL FROM audit_events WHERE action = ? ORDER BY id DESC LIMIT 1",
+                    [action],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(row, ("railwatch".into(), Some("new.person@app.test".into()), "GET /dashboard".into(), true), "{action}");
+    }
+
+    let owner: i64 = one(&s, "SELECT id FROM users WHERE email = 'owner@host.test'", []);
+    user(&s, "Guest", "guest@else.test", &password, true);
+    let inv = s.control.tx(|tx| control::create_invitation(tx, host, owner, "guest@else.test", "member")).unwrap();
+    let mut guest = Browser::default();
+    guest.sign_in(&s, "guest@else.test", &password);
+    guest.get(&s, &format!("/invitations/{}", inv.token));
+    let request: String = one(&s, "SELECT request FROM audit_events WHERE action = 'invitation.accepted'", []);
+    assert_eq!(request, "GET /invitations/[hidden]");
+}
+
 /// Through the trusted proxy a user may revoke or replace only tokens of
 /// the proxy's account (or an app in it), not one they made for another
 /// account; signed in natively they still manage all their tokens.

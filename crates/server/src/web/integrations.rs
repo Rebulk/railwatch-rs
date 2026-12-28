@@ -192,7 +192,7 @@ async fn create(cx: Ctx, p: Params) -> Response {
         return cx.redirect(Redirect::to(INDEX).errors(errors));
     }
     let cipher = cipher(&cx);
-    match cx.state.db(move |c| c.with(|x| integration::insert(x, &cipher, account, &kind, &name, &settings))).await {
+    match cx.state.db(move |c| c.tx(|x| Ok(integration::insert(x, &cipher, account, &kind, &name, &settings)?))).await {
         Ok(_) => cx.redirect(Redirect::to(INDEX).notice("Integration added")),
         Err(e) => internal(e),
     }
@@ -236,7 +236,7 @@ async fn update(cx: Ctx, Path(id): Path<i64>, p: Params) -> Response {
     if !errors.is_empty() {
         return cx.redirect(Redirect::to(INDEX).errors(errors));
     }
-    match cx.state.db(move |c| c.with(|x| integration::update(x, &cipher, &found, &name, enabled, &settings))).await {
+    match cx.state.db(move |c| c.tx(|x| Ok(integration::update(x, &cipher, &found, &name, enabled, &settings)?))).await {
         Ok(()) => cx.redirect(Redirect::to(INDEX).notice("Integration updated")),
         Err(e) => internal(e),
     }

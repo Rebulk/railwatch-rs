@@ -148,7 +148,8 @@ impl WebState {
     /// Runs a blocking control-DB closure off the async runtime.
     pub async fn db<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Control) -> T + Send + 'static) -> T {
         let control = self.control.clone();
-        tokio::task::spawn_blocking(move || f(&control)).await.expect("control DB task panicked")
+        let actor = crate::audit::current();
+        tokio::task::spawn_blocking(move || crate::audit::on_thread(actor, || f(&control))).await.expect("control DB task panicked")
     }
 }
 
