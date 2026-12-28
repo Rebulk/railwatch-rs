@@ -233,9 +233,7 @@ impl Control {
     }
 
     pub fn open_with(path: &Path, enforce_quota: bool) -> rusqlite::Result<Control> {
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch("PRAGMA journal_mode = wal; PRAGMA synchronous = normal; PRAGMA foreign_keys = on;")?;
+        let mut conn = Self::connect(path)?;
         control_schema::migrate(&mut conn)?;
         Ok(Control {
             path: path.to_owned(),
@@ -246,6 +244,27 @@ impl Control {
             health: Mutex::new(None),
             health_reads: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    fn connect(path: &Path) -> rusqlite::Result<Connection> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch("PRAGMA journal_mode = wal; PRAGMA synchronous = normal; PRAGMA foreign_keys = on;")?;
+        Ok(conn)
+    }
+
+    /// A connection of the caller's own, for background work that reads
+    /// telemetry between its control reads and writes. `conn` is one lock
+    /// for the whole server: held for such a read, it stopped sign-ins, MCP
+    /// and `/up` for up to 95 seconds.
+    ///
+    /// It waits a minute for another writer, not five seconds: nobody is
+    /// waiting for it, and a scan that gives up between recording an issue
+    /// and firing its alert never fires it.
+    pub fn own_conn(&self) -> rusqlite::Result<Connection> {
+        let conn = Self::connect(&self.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        Ok(conn)
     }
 
     /// One Laravel runtime per control database. Configure before starting

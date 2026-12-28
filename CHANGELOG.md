@@ -15,6 +15,9 @@ tag is a release candidate (marked pre-release, not "latest", so
 - Railwatch now runs its dashboard, APIs, ingest routes and background
   jobs in one Laravel Rust application with Inertia 3. Existing databases,
   cookies, tokens, SDKs and Action Cable clients continue to work.
+- Detector scans no longer hold the server's shared database connection while
+  they read telemetry. On a large install that stopped sign-ins, MCP calls and
+  `/up` for up to a minute and a half every ten minutes.
 - The dashboard batches application and environment reads. Scheduled
   detector scans select eligible environments in one query.
 - Security: `/mcp` and `/api/v1` refuse a request without a valid token
