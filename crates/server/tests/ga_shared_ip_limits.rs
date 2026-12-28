@@ -127,11 +127,12 @@ async fn one_tokens_mcp_calls_never_use_up_another_tokens_shared_address_limit()
         assert_eq!(call(variant.clone()).await.unwrap(), 429, "{variant:?} shares Alice's bucket");
     }
     assert_eq!(call(bob.clone()).await.unwrap(), 200, "Bob, same address, is not");
-    // Oversized bodies (413) count toward the address: past the limit,
-    // even a valid token from that address is refused.
+    // Requests without a token count toward the address, however large the
+    // body they announce (it is not read): past the limit, even a valid
+    // token from that address is refused.
     let oversized = move || {
         tokio::task::spawn_blocking(move || {
-            // Chunked, so the server reads up to its 4 MiB cap and stops.
+            // Chunked: more than the 4 MiB cap, had the server read it.
             let mut s = std::net::TcpStream::connect(addr).unwrap();
             s.write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
             let chunk = vec![b' '; 1 << 20];
@@ -147,8 +148,8 @@ async fn one_tokens_mcp_calls_never_use_up_another_tokens_shared_address_limit()
         })
     };
     for _ in 0..limit {
-        assert_eq!(oversized().await.unwrap(), 413);
+        assert_eq!(oversized().await.unwrap(), 401);
     }
-    assert_eq!(call(bob.clone()).await.unwrap(), 429, "the address is full of 413s");
+    assert_eq!(call(bob.clone()).await.unwrap(), 429, "the address is full of refusals");
     let _ = std::fs::remove_dir_all(&d);
 }

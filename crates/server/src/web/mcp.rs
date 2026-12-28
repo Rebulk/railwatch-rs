@@ -213,7 +213,7 @@ async fn create(axum::Extension(state): axum::Extension<Arc<WebState>>, req: Req
     // requests that do not authenticate count toward the address's limit;
     // an authenticated one counts toward its credential's (GA review
     // 2026-11-19 T4: tenants behind one egress address shared one budget).
-    let ip = state.client_ip(&req);
+    let ip = crate::rate_limit::network(state.client_ip(&req));
     // Keyed on the token as authentication reads it, so `Bearer T`,
     // `Bearer T ` and `Bearer T\t` share one bucket (PR #107 review M3).
     let credential = credential_key(req.headers().get(header::AUTHORIZATION));
@@ -233,14 +233,22 @@ async fn create(axum::Extension(state): axum::Extension<Arc<WebState>>, req: Req
             return json_body(StatusCode::FORBIDDEN, &refused);
         }
     };
-    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
-        // Not authenticated yet: it counts toward the address.
-        state.mcp_preauth_limit.exceeded(&ip);
-        return json_body(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "body too large"}));
-    };
     let now = crate::time::now_micros();
     let mut request = laravel::http::Request::from_http(Request::from_parts(parts, Default::default()));
     let token = TokenGuard { now, proxied }.user(&mut request).await;
+    // Refused before the body is read: a stranger must not make the server
+    // hold 4 MiB per connection.
+    if matches!(token, Ok(None)) {
+        state.mcp_preauth_limit.exceeded(&ip);
+        return json_body(StatusCode::UNAUTHORIZED, &json!({"error": "unauthorized"}));
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
+        match &credential {
+            Some(c) => credential_limit().exceeded(c),
+            None => state.mcp_preauth_limit.exceeded(&ip),
+        };
+        return json_body(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error": "body too large"}));
+    };
     let s = state.clone();
     let (status, v) = tokio::task::spawn_blocking(move || {
         let env = Env { control: &s.control, tenants: &s.tenants, readers: &s.readers, cursor_key: &s.cursor_key };

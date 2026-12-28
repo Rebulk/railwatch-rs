@@ -92,6 +92,8 @@ pub struct WebState {
     /// McpController's preauth-ip limit: 300 a minute per IP, before the
     /// token lookup.
     pub mcp_preauth_limit: FixedWindow<IpAddr>,
+    /// /api/v1 requests that do not authenticate: 300 a minute per IP.
+    pub api_preauth_limit: FixedWindow<IpAddr>,
     /// Api::BaseController's rate_limit: 600 a minute per user, per controller.
     pub api_rate_limit: FixedWindow<(&'static str, i64)>,
     /// Every page's Content-Security-Policy (document::content_security_policy).
@@ -130,6 +132,7 @@ impl WebState {
             invitation_account_limit: FixedWindow::with_window(20, Duration::from_secs(3600)),
             settings_cipher: crate::alerts::integration::SettingsCipher::new(&secret),
             mcp_preauth_limit: mcp::preauth_limit(),
+            api_preauth_limit: mcp::preauth_limit(),
             api_rate_limit: api::rate_limit(),
             csp,
             config,

@@ -13,10 +13,24 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const WINDOW: Duration = Duration::from_secs(60);
+
+/// The key one client is counted under: an IPv4 address (IPv4-mapped IPv6
+/// included), or an IPv6 /64, which is what one host is given. Counting
+/// single IPv6 addresses would give one host as many fresh limits as it likes.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+    }
+}
 
 pub struct FixedWindow<K> {
     limit: u64,

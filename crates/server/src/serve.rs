@@ -81,21 +81,9 @@ struct IpSlot {
 }
 
 impl PerIp {
-    /// The key one client is counted under: an IPv4 address (IPv4-mapped
-    /// IPv6 included), or an IPv6 /64, which is what one host is given.
-    fn key(ip: IpAddr) -> IpAddr {
-        match ip {
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
-            },
-        }
-    }
-
     /// A slot for a connection from `ip`, or None when it has `max` open.
     fn take(&self, ip: IpAddr, max: usize) -> Option<IpSlot> {
-        let key = Self::key(ip);
+        let key = crate::rate_limit::network(ip);
         let mut counts = self.0.lock().unwrap();
         let n = counts.entry(key).or_insert(0);
         if *n >= max {
@@ -542,7 +530,7 @@ mod tests {
 
     #[test]
     fn per_ip_key_is_the_ipv4_address_or_the_ipv6_64() {
-        let key = |s: &str| PerIp::key(s.parse().unwrap()).to_string();
+        let key = |s: &str| crate::rate_limit::network(s.parse().unwrap()).to_string();
         assert_eq!(key("203.0.113.7"), "203.0.113.7");
         assert_eq!(key("::ffff:203.0.113.7"), "203.0.113.7");
         assert_eq!(key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::");

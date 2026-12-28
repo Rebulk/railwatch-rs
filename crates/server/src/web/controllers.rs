@@ -161,7 +161,7 @@ fn own_session_only(cx: &Ctx) -> Option<i64> {
 
 fn rate_limited(cx: &Ctx, limit: &crate::rate_limit::FixedWindow<std::net::IpAddr>, to: &str, alert: &str) -> Result<(), Response> {
     let ip: std::net::IpAddr = cx.current.ip.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
-    if limit.exceeded(&ip) { Err(cx.redirect(Redirect::to(to).alert(alert))) } else { Ok(()) }
+    if limit.exceeded(&crate::rate_limit::network(ip)) { Err(cx.redirect(Redirect::to(to).alert(alert))) } else { Ok(()) }
 }
 
 /// The invitation throttle (WebState::invitation_*_limit): one more email
@@ -295,9 +295,7 @@ async fn sign_up_new(cx: Ctx) -> Response {
 }
 
 async fn sign_up_create(cx: Ctx, p: Params) -> Response {
-    if cx.state.sign_up_limit.exceeded(&cx.current.ip.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))) {
-        return cx.redirect(Redirect::to("/sign_up").alert("Too many sign-up attempts. Try again later."));
-    }
+    guard!(rate_limited(&cx, &cx.state.sign_up_limit, "/sign_up", "Too many sign-up attempts. Try again later."));
     guard!(require_no_authentication(&cx));
     let token = p.s("invitation_token");
     // Where a failed attempt goes back to: the invitation page keeps its

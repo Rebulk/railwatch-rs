@@ -539,3 +539,53 @@ fn pages_allow_only_this_servers_scripts_and_the_dark_mode_script_by_hash() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Requests without a login
+
+/// Sends the head of a POST that announces 4 MB and no body, and returns the
+/// status the server answers with, None when it waits for the body.
+fn status_before_the_body(s: &Server, path: &str) -> Option<u16> {
+    let mut c = TcpStream::connect(s.addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    c.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 4000000\r\n\r\n", s.addr).as_bytes()).unwrap();
+    let mut buf = [0u8; 64];
+    let n = c.read(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf[..n]).split(' ').nth(1)?.parse().ok()
+}
+
+#[test]
+fn a_request_without_a_token_is_refused_before_its_body_is_read() {
+    let s = start("body-order", "invite");
+    for path in ["/mcp", "/api/v1/issues/1/comments"] {
+        assert_eq!(status_before_the_body(&s, path), Some(401), "{path}");
+    }
+}
+
+/// One host is given an IPv6 /64: a new address from it for every request
+/// must not be a new limit.
+#[test]
+fn per_ip_limits_count_an_ipv6_network_as_one_client() {
+    let s = start_with("ipv6", "invite", true);
+    let refused = |path: &str, network: &str, host: usize| {
+        let from = format!("2001:db8:1:{network}::{host:x}");
+        Browser::default().request(&s, "POST", path, None, &[("X-Forwarded-For", &from), ("Authorization", "Bearer wrong")]).status
+    };
+    for path in ["/mcp", "/api/v1/issues/1/comments"] {
+        for host in 1..=300 {
+            assert_eq!(refused(path, "1", host), 401, "{path} {host}");
+        }
+        assert_eq!(refused(path, "1", 301), 429, "{path}");
+        assert_eq!(refused(path, "2", 1), 401, "{path}: another network has its own");
+    }
+
+    let mut b = Browser::default();
+    let token = b.csrf(&s);
+    let mut last = None;
+    for host in 1..=31 {
+        let from = format!("2001:db8:1:1::{host:x}");
+        last = Some(b.request(&s, "POST", "/sign_in", Some("email=a%40example.com&password=wrong"), &[("X-CSRF-Token", &token), ("X-Forwarded-For", &from)]));
+    }
+    let flash = b.flash_after(&s, &last.unwrap()).to_string();
+    assert!(flash.contains("Too many sign-in attempts"), "{flash}");
+}
