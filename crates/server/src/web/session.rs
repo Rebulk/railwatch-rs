@@ -262,9 +262,8 @@ async fn middleware(state: Arc<WebState>, mut request: Request, next: Next) -> R
         user_id: current.user.as_ref().map(|u| u.id),
         email: current.user.as_ref().map(|u| u.email.clone()),
         session_id: current.session.as_ref().map(|s| s.id),
-        ip: Some(current.ip.clone()),
-        user_agent: current.user_agent.as_deref().map(|ua| ua.chars().take(255).collect()),
-        request: format!("{method} {}", req.uri().path().chars().take(255).collect::<String>()),
+        // The address and route, from the layer outside this one.
+        ..crate::audit::current().unwrap_or_default()
     };
     let mut res = crate::audit::scope(actor, next.run(Request::from_http(req))).await;
 

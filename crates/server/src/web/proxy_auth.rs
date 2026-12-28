@@ -126,7 +126,7 @@ pub struct VerifyProxy;
 impl Middleware for VerifyProxy {
     async fn handle(&self, mut req: Request, next: Next) -> laravel::Result<Response> {
         let value = req.headers_mut().remove(HEADER);
-        let state = req.extension::<std::sync::Arc<super::WebState>>().expect("web state");
+        let state = req.extension::<std::sync::Arc<super::WebState>>().expect("web state").clone();
         if let (Some(secret), Some(value)) = (state.config.trusted_proxy_secret.as_deref(), value) {
             let now = crate::time::now_micros().div_euclid(1_000_000);
             match value.to_str().map_err(|_| "not ASCII").and_then(|v| verify(secret, v, now)) {
@@ -139,7 +139,17 @@ impl Middleware for VerifyProxy {
                 }
             }
         }
-        Ok(next.run(req).await)
+        // Here, before the session is known: resolving a proxied request can
+        // itself create the user and change their role.
+        let req = req.into_http();
+        let actor = crate::audit::Actor {
+            email: req.extensions().get::<Proxied>().map(|p| control::normalize_email(&p.0.email)),
+            ip: Some(state.client_ip(&req).to_string()),
+            user_agent: req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|ua| ua.chars().take(255).collect()),
+            request: format!("{} {}", req.method(), crate::audit::route(req.uri().path())),
+            ..Default::default()
+        };
+        Ok(crate::audit::scope(actor, next.run(Request::from_http(req))).await)
     }
 }
 

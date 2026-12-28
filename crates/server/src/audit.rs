@@ -25,7 +25,7 @@ pub struct Actor {
     pub session_id: Option<i64>,
     pub ip: Option<String>,
     pub user_agent: Option<String>,
-    /// "POST /settings/integrations": never the query, which may carry a token.
+    /// "POST /settings/integrations" (`route`).
     pub request: String,
 }
 
@@ -34,6 +34,14 @@ tokio::task_local! {
 }
 thread_local! {
     static BLOCKING: RefCell<Option<Actor>> = const { RefCell::new(None) };
+}
+
+/// A request path fit to keep forever: without its query, and with anything
+/// that is not plainly a word or a row id left out. `/invitations/{token}`
+/// carries a credential, and so may a route added later.
+pub fn route(path: &str) -> String {
+    let plain = |s: &str| s.len() <= 24 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    path.split('/').take(12).map(|s| if plain(s) { s } else { "[hidden]" }).collect::<Vec<_>>().join("/")
 }
 
 /// Runs a request's handler with `actor` behind every write it makes.
@@ -240,4 +248,16 @@ pub(crate) fn create(tx: &Connection) -> rusqlite::Result<()> {
         sql += &trigger(a, "changed", &of, &other, "NEW", Some(changed));
     }
     tx.execute_batch(&sql)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_recorded_route_keeps_words_and_ids_and_no_token() {
+        assert_eq!(super::route("/settings/invitations/12/resend"), "/settings/invitations/12/resend");
+        assert_eq!(super::route("/auth/google_oauth2/callback"), "/auth/google_oauth2/callback");
+        for _ in 0..50 {
+            assert_eq!(super::route(&format!("/invitations/{}", crate::control::base58(32))), "/invitations/[hidden]");
+        }
+    }
 }

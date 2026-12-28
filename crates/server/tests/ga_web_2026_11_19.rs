@@ -1130,6 +1130,39 @@ fn the_audit_trail_names_who_changed_access_and_from_which_page() {
     assert_eq!(one::<i64>(&s, "SELECT count(*) FROM audit_events WHERE source IS NULL", []), 0, "nothing the server did looks like an outside write");
 }
 
+/// Resolving a proxied request creates the user before any handler runs; the
+/// trail still says who came, from where. An invitation link's token is a
+/// credential and is not kept.
+#[test]
+fn the_audit_trail_covers_proxied_users_and_hides_invitation_tokens() {
+    let s = start("audit-proxy", "open", true);
+    let (host, _, _, password) = proxy_fixture(&s);
+    let mut b = Browser::proxied("New.Person@app.test", "member");
+    assert_eq!(b.get(&s, "/dashboard").status, 200);
+    for action in ["user.created", "member.created", "session.created"] {
+        let row = s
+            .control
+            .with(|x| {
+                x.query_row(
+                    "SELECT source, actor_email, request, ip_address IS NOT NULL FROM audit_events WHERE action = ? ORDER BY id DESC LIMIT 1",
+                    [action],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(row, ("railwatch".into(), Some("new.person@app.test".into()), "GET /dashboard".into(), true), "{action}");
+    }
+
+    let owner: i64 = one(&s, "SELECT id FROM users WHERE email = 'owner@host.test'", []);
+    user(&s, "Guest", "guest@else.test", &password, true);
+    let inv = s.control.tx(|tx| control::create_invitation(tx, host, owner, "guest@else.test", "member")).unwrap();
+    let mut guest = Browser::default();
+    guest.sign_in(&s, "guest@else.test", &password);
+    guest.get(&s, &format!("/invitations/{}", inv.token));
+    let request: String = one(&s, "SELECT request FROM audit_events WHERE action = 'invitation.accepted'", []);
+    assert_eq!(request, "GET /invitations/[hidden]");
+}
+
 /// Through the trusted proxy a user may revoke or replace only tokens of
 /// the proxy's account (or an app in it), not one they made for another
 /// account; signed in natively they still manage all their tokens.
