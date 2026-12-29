@@ -468,7 +468,11 @@ pub fn rewrite_index_hints(sql: &str) -> std::borrow::Cow<'_, str> {
     if !sql.contains("INDEXED") {
         return sql.into();
     }
-    let rewritten = RE.replace_all(sql, |c: &regex::Captures<'_>| {
+    // A hint on an attached file's own table (`c3.executions`, unquoted)
+    // is meant for that file and kept: masked while the views' hints go.
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b([cd]\d+\.\w+) INDEXED BY").unwrap());
+    let masked = FILE.replace_all(sql, "$1 \u{1}BY");
+    let rewritten = RE.replace_all(&masked, |c: &regex::Captures<'_>| {
         let table = &c[1];
         let hint = c.get(3).map(|m| m.as_str());
         let alias = c.get(2).map_or_else(|| format!("\"{table}\""), |a| a.as_str().trim().to_string());
@@ -478,7 +482,7 @@ pub fn rewrite_index_hints(sql: &str) -> std::borrow::Cow<'_, str> {
             format!("\"{table}\"{}", c.get(2).map_or("", |a| a.as_str()))
         }
     });
-    strip_index_hints(&rewritten).into_owned().into()
+    strip_index_hints(&rewritten).replace('\u{1}', "INDEXED ").into()
 }
 
 /// Removes `INDEXED BY <name>` and `NOT INDEXED`, which cannot name a view.

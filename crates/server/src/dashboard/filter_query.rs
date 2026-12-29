@@ -895,6 +895,10 @@ pub fn requests(conn: &Connection, p: &Parsed, from: i64, to: i64) -> rusqlite::
     } else if c.from.is_none() && !c.none {
         c.from = match seek(conn, p, (lo, hi))? {
             Some(from) => Some(from),
+            None if p.field("path").is_some() || p.field("probe") == Some("true") => match path_seek(conn, p, (lo, hi))? {
+                Some(from) => Some(from),
+                None => request_index(conn)?,
+            },
             None if has_request_keys(p) => request_index(conn)?,
             None => None,
         };
@@ -937,6 +941,102 @@ fn seek(conn: &Connection, p: &Parsed, (lo, hi): (i64, i64)) -> rusqlite::Result
         return Ok(None);
     }
     Ok(Some(format!("\"executions\" INDEXED BY {index}")))
+}
+
+/// Distinct paths a file may have for `path_seek` to step through them,
+/// and how many matching ones it names in the statement.
+const PATHS_MAX: usize = 20_000;
+const PATHS_NAMED: usize = 500;
+
+/// `executions` as the requests of the paths `path:` and `probe:true`
+/// match, one branch per day file of the window: a seek on the path index
+/// where the file has it (its distinct paths are stepped through first and
+/// the matching ones named), and the request index where it does not yet
+/// (schema::ADDED_INDEXES). The query's own conditions still apply, so the
+/// rows are the request index's.
+///
+/// None when it would not pay, as in `seek`: the matching requests are many
+/// or a good part of the window's, a file has too many paths, or no file has
+/// the index.
+fn path_seek(conn: &Connection, p: &Parsed, (lo, hi): (i64, i64)) -> rusqlite::Result<Option<String>> {
+    use crate::schema::{PATH_INDEX, REQUEST_INDEX, has_index};
+    let files: Vec<String> = if crate::storage::reader::is_union(conn) {
+        let all = crate::storage::reader::branches(conn, "executions")?;
+        crate::storage::reader::within(all, "executions", (lo, hi)).into_iter().map(|b| b.alias).collect()
+    } else {
+        vec!["main".into()]
+    };
+    let mut only = Parsed::default();
+    for k in ["path", "probe"] {
+        if let Some(v) = p.fields.get(k) {
+            only.fields.insert(k.into(), v.clone());
+        }
+    }
+    let path = detail_sql("executions", "$.path");
+    let mut matching = Cond::new();
+    request_detail(&mut matching, "executions", &only);
+    let matching_sql = matching.sql().replace(&path, "v");
+    let (mut branches, mut found, mut indexed) = (vec![], 0, false);
+    for f in &files {
+        if !has_index(conn, f, PATH_INDEX)? {
+            let hint = if has_index(conn, f, REQUEST_INDEX)? { format!(" INDEXED BY {REQUEST_INDEX}") } else { String::new() };
+            branches.push(format!("SELECT * FROM {f}.executions{hint} WHERE kind = 'request'"));
+            continue;
+        }
+        indexed = true;
+        let table = format!("{f}.\"executions\" AS \"executions\" INDEXED BY {PATH_INDEX}");
+        // One seek per distinct path: the first past the last.
+        let sql = format!(
+            "WITH RECURSIVE p(v) AS (SELECT (SELECT {path} FROM {table} WHERE \"executions\".\"kind\" = 'request' AND {path} >= '' ORDER BY {path} LIMIT 1) \
+             UNION ALL SELECT (SELECT {path} FROM {table} WHERE \"executions\".\"kind\" = 'request' AND {path} > p.v ORDER BY {path} LIMIT 1) FROM p WHERE v IS NOT NULL \
+             LIMIT {}) SELECT v, ({matching_sql}) AS hit FROM p",
+            PATHS_MAX + 1
+        );
+        let mut paths: Vec<String> = vec![];
+        let mut seen = 0;
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(matching.binds.iter()))?;
+        while let Some(r) = rows.next()? {
+            seen += 1;
+            if r.get::<_, Option<bool>>(1)? == Some(true) {
+                paths.push(r.get(0)?);
+            }
+        }
+        // The paths go into the statement, whose hints are rewritten by text
+        // (reader::rewrite_index_hints): one that looks like a hint, or that
+        // holds a control character, is left to the scan.
+        if seen > PATHS_MAX || paths.len() > PATHS_NAMED || paths.iter().any(|p| p.contains("INDEXED") || p.contains(char::is_control)) {
+            return Ok(None);
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        let list = paths.iter().map(|p| format!("'{}'", p.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+        // The table's own column names, so that the index's expression matches.
+        let detail = "json_extract(\"detail\", '$.path')";
+        let named = format!("FROM {f}.executions INDEXED BY {PATH_INDEX} WHERE kind = 'request' AND {detail} IN ({list})");
+        found += conn.query_row(
+            &format!("SELECT COUNT(*) FROM (SELECT 1 {named} AND occurred_at BETWEEN ?1 AND ?2 LIMIT {})", SEEK_MAX + 1 - found),
+            [qt(lo), qt(hi)],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if found > SEEK_MAX {
+            return Ok(None);
+        }
+        branches.push(format!("SELECT * {named}"));
+    }
+    if !indexed {
+        return Ok(None);
+    }
+    let enough = found * SEEK_COST;
+    if count_up_to(conn, "index_executions_on_kind_and_occurred_at", &window_requests(lo, hi), enough)? < enough {
+        return Ok(None);
+    }
+    if branches.is_empty() {
+        // No path matches: one branch that holds no row keeps the shape.
+        branches.push(format!("SELECT * FROM {}.executions WHERE 0", files[0]));
+    }
+    Ok(Some(format!("({}) AS \"executions\"", branches.join(" UNION ALL "))))
 }
 
 fn window_requests(lo: i64, hi: i64) -> Cond {

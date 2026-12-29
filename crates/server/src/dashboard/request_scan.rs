@@ -1125,6 +1125,129 @@ mod per_day_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// path: and probe:true over a long window seek on the path index where
+    /// the day files have it, whatever the pattern (a prefix, a substring,
+    /// another case, a quote in the path), and answer as the scan does: with
+    /// the index on every file, on some (between an upgrade and the
+    /// background build), on none, and on a single file.
+    #[test]
+    fn a_rare_path_over_a_long_window_is_a_seek_with_the_same_answer() {
+        let dir = std::env::temp_dir().join(format!("rw-path-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.sqlite3");
+        let t = crate::tenants::open_tenant(&file).unwrap();
+        t.execute_batch("BEGIN").unwrap();
+        let mut id = 0;
+        for day in 1..=10 {
+            for i in 0..300i64 {
+                id += 1;
+                let path = match i {
+                    3 => Some("/mcp/oauth/token".to_string()),
+                    4 => Some("/MCP/oauth/Token".to_string()),
+                    5 => Some(format!("/it's/{day}?a=\"b\"")),
+                    6 => Some("/.env".to_string()),
+                    7 => None,
+                    8 if day == 4 => Some("/a INDEXED BY b".to_string()),
+                    _ => Some(format!("/orders/{}", i % 40)),
+                };
+                let mut detail = serde_json::json!({"ip": "10.0.0.1", "user_agent": "ua"});
+                if let Some(p) = path {
+                    detail["path"] = Value::from(p);
+                }
+                t.execute(
+                    "INSERT INTO executions (id, execution_id, kind, name, method, group_hash, status, occurred_at, duration, user_ref, detail) \
+                     VALUES (?1, ?2, 'request', 'GET /x', 'GET', 'g', ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        id,
+                        format!("e{id}"),
+                        [200, 404][(id % 2) as usize],
+                        format!("2026-10-{day:02} {:02}:{:02}:00.{id:06}", i % 24, i % 60),
+                        1000 + id,
+                        (i % 2 == 0).then_some("busy"),
+                        detail.to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        t.execute_batch("COMMIT").unwrap();
+        drop(t);
+        let to = crate::time::parse_db_time("2026-10-10 23:59:59").unwrap();
+        let from = to - 30 * 86_400_000_000;
+        let split = |name: &str, indexed: &dyn Fn(usize) -> bool| {
+            let d = dir.join(name);
+            crate::storage::export::split(&file, &d).unwrap();
+            for (i, day) in crate::storage::layout::days(&d, crate::storage::layout::Tier::Core).iter().enumerate() {
+                let c = Connection::open(crate::storage::layout::day_path(&d, crate::storage::layout::Tier::Core, day)).unwrap();
+                if !indexed(i) {
+                    c.execute_batch(&format!("DROP INDEX {}", crate::schema::PATH_INDEX)).unwrap();
+                }
+            }
+            crate::storage::reader::open(&d).unwrap().0
+        };
+        let (all, some, none) = (split("all", &|_| true), split("some", &|i| i % 3 != 0), split("none", &|_| false));
+        let single = crate::dashboard::pool::open_reader(&file).unwrap();
+        // "path:indexed" matches a path that is never written into the
+        // statement; in "some", its day is one without the index.
+        for (q, seeks, rows) in [
+            ("path:/mcp/oauth*", true, 20),
+            ("path:oauth/tok", true, 20),
+            ("path:/mcp/oauth* status:404", true, 10),
+            ("path:/it's*", true, 10),
+            ("path:/mcp*|/it's*", true, 30),
+            ("path:/mcp/oauth* after:2026-10-09T00:00:00Z", true, 4),
+            ("path:/nowhere*", true, 0),
+            ("probe:true", true, 10),
+            ("probe:true path:/.e*", true, 10),
+            ("probe:false path:/.e*", true, 0),
+            ("path:indexed", false, 1),
+            ("path:/orders*", false, 2949),
+            ("probe:false", false, 2990),
+        ] {
+            let p = parse(Some(q));
+            let run = |c: &Connection, expect: Option<bool>| {
+                let mut cond = requests(c, &p, from, to).unwrap();
+                match expect {
+                    Some(seek) => assert_eq!(cond.from.as_deref().is_some_and(|f| f.contains("UNION ALL") || f.starts_with('(')), seek, "{q}: {:?}", cond.from),
+                    None => cond.from = None,
+                }
+                let query = Query {
+                    group_by: vec![Key::Path, Key::Status],
+                    metrics: METRICS.to_vec(),
+                    sort: "count",
+                    asc: false,
+                    limit: 50,
+                    min_count: 1,
+                    tail: false,
+                    budget: None,
+                };
+                let (s, v) = super::query(c, &cond, &p, &query, MAX_SCAN).unwrap();
+                let mut ids = vec![];
+                scan_page(c, &cond, MAX_SCAN, |r, id| ids.push((r.execution_id.to_string(), id))).unwrap();
+                (s.rows, v.to_string(), ids)
+            };
+            let want = run(&single, None);
+            assert_eq!(want.0, rows, "{q}");
+            for (name, c, seek) in [("single", &single, seeks), ("all", &all, seeks), ("some", &some, seeks || q == "path:indexed"), ("none", &none, false)] {
+                assert_eq!(run(c, Some(seek)), want, "{q} {name}");
+            }
+        }
+        // Every day's branch seeks on the path; none reads the window.
+        let cond = requests(&all, &parse(Some("path:/mcp/oauth*")), from, to).unwrap();
+        let sql = crate::storage::reader::rewrite_index_hints(&scan_sql(&all, &cond, MAX_SCAN).unwrap()).into_owned();
+        let plan: Vec<String> = all
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(cond.binds.iter()), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let reads: Vec<&String> = plan.iter().filter(|l| l.starts_with("SEARCH") || l.starts_with("SCAN")).collect();
+        assert_eq!(reads.len(), 10, "{plan:#?}");
+        assert!(reads.iter().all(|l| l.contains("idx_executions_paths (<expr>=? AND occurred_at>? AND occurred_at<?)")), "{plan:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Requests with every field the request index holds, in all their
     /// shapes (missing, null, false, empty, named, unnamed, nested).
     fn varied_requests(t: &Connection, days: &[&str]) {
@@ -1321,7 +1444,7 @@ mod per_day_tests {
         let t = crate::tenants::open_tenant(&dir.join("t.sqlite3")).unwrap();
         // The detail column's position in executions.
         let detail: i64 = t.query_row("SELECT cid FROM pragma_table_info('executions') WHERE name = 'detail'", [], |r| r.get(0)).unwrap();
-        for q in ["", "ip:1.2.3.4", "ua:curl path:/admin* probe:true", "rate_limited:search halted:true unpermitted:role", "outcome:served|refused"] {
+        for q in ["", "ip:1.2.3.4", "ua:curl ip:10.0.0.0/8", "rate_limited:search halted:true unpermitted:role", "outcome:served|refused"] {
             let p = parse(Some(q));
             let cond = requests(&t, &p, 0, i64::MAX / 2).unwrap();
             // scan's own statement, as EXPLAIN: no Column read of the table's detail.
