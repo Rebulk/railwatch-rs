@@ -74,8 +74,11 @@ pub fn split(file: &Path, dir: &Path) -> Result<Moved, String> {
         let mut s = meta.prepare(&format!("SELECT DISTINCT substr({col}, 1, 10) FROM src.\"{t}\" WHERE {col} IS NOT NULL")).map_err(e)?;
         for d in s.query_map([], |r| r.get::<_, String>(0)).map_err(e)? {
             let d = d.map_err(e)?;
-            if layout::day_of(&d) == Some(d.as_str()) && !days.iter().any(|(tt, dd)| *tt == Tier::of(t) && *dd == d) {
-                days.push((Tier::of(t), d));
+            if layout::day_of(&d) == Some(d.as_str()) {
+                let file = (Tier::of(t), Tier::of(t).file_day(&d));
+                if !days.contains(&file) {
+                    days.push(file);
+                }
             }
         }
     }
@@ -88,7 +91,7 @@ pub fn split(file: &Path, dir: &Path) -> Result<Moved, String> {
         let c = layout::open_or_create(&path).map_err(e)?;
         c.execute("ATTACH DATABASE ?1 AS src", [uri(file)]).map_err(e)?;
         c.execute_batch("BEGIN").map_err(e)?;
-        let next = super::writer::shift_day(day, 1);
+        let next = super::writer::shift_day(day, tier.span_days());
         for t in layout::day_tables().into_iter().filter(|t| Tier::of(t) == *tier) {
             let col = day_column(t);
             let cols = columns(&c, "src", t).map_err(e)?;
@@ -100,7 +103,7 @@ pub fn split(file: &Path, dir: &Path) -> Result<Moved, String> {
                 .map_err(e)? as i64;
             super::writer::set_seq(&c, t, marks.get(t).copied().unwrap_or(0)).map_err(e)?;
         }
-        if *tier == Tier::Detail {
+        if *tier == Tier::Logs {
             c.execute("INSERT INTO logs_fts(rowid, message) SELECT id, message FROM logs", []).map_err(e)?;
         }
         c.execute_batch("COMMIT").map_err(e)?;
@@ -150,12 +153,12 @@ pub fn export(dir: &Path, file: &Path) -> Result<Moved, String> {
     c.execute("DETACH DATABASE src", []).map_err(e)?;
     out.files += 1;
     for path in layout::all_files(dir).into_iter().skip(1) {
-        let tier = if path.parent().is_some_and(|p| p.ends_with(Tier::Core.dir())) { Tier::Core } else { Tier::Detail };
+        let tier = layout::DAY_TIERS.into_iter().find(|t| path.parent().is_some_and(|p| p.ends_with(t.dir()))).unwrap_or(Tier::Core);
         c.execute("ATTACH DATABASE ?1 AS src", [uri(&path)]).map_err(e)?;
         c.execute_batch("BEGIN").map_err(e)?;
         // Core files also hold exemplar child rows (detail tables).
         for t in layout::day_tables() {
-            if tier == Tier::Detail && Tier::of(t) != Tier::Detail {
+            if !tier.holds(t) {
                 continue;
             }
             let cols = columns(&c, "src", t).map_err(e)?;
@@ -226,6 +229,7 @@ mod tests {
         let s = split(&single, &dir).unwrap();
         assert_eq!(s.rows, 10);
         assert_eq!(layout::days(&dir, Tier::Core), vec!["2026-10-12", "2026-10-13", "2026-10-14"]);
+        assert_eq!(layout::days(&dir, Tier::Logs), vec!["2026-10-12"]);
         // A new row continues after the single file's ids.
         let w = super::super::writer::DayWriter::open(&dir).unwrap();
         assert_eq!(super::super::writer::read_marks(w.meta_conn()).unwrap()["executions"], 3);

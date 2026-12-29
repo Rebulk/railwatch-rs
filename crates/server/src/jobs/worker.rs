@@ -214,7 +214,7 @@ impl Worker {
                         let p = super::prune::prune_days(&control, &dir, &t.write, env, tiers)?;
                         // As after the disk budget: every handle to the
                         // deleted files goes, or their space stays in use.
-                        if p.detail_files + p.core_files > 0 {
+                        if p.detail_files + p.core_files + p.log_files > 0 {
                             self.reattach();
                             if let Some(release) = &self.on_release {
                                 release();

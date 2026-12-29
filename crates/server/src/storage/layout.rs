@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use crate::schema;
 
-/// The three kinds of file in an environment's directory.
+/// The kinds of file in an environment's directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tier {
     /// Long-lived rows: rollups, receipts, people, query shapes.
@@ -16,11 +16,14 @@ pub enum Tier {
     Core,
     /// The bulky child rows (7 days by default; exemplars move to Core).
     Detail,
+    /// Log lines, one file a week: a small share of the bytes and worth
+    /// keeping long after the queries of the same requests.
+    Logs,
 }
 
 /// Child rows that make up most of a tenant file (queries and their four
 /// indexes alone are ~50%, research/IMPROVEMENTS.md).
-pub const DETAIL_TABLES: &[&str] = &["queries", "cache_events", "view_renders", "logs", "spans"];
+pub const DETAIL_TABLES: &[&str] = &["queries", "cache_events", "view_renders", "spans"];
 
 /// Rows that must outlive any one day: the dedup state, the rollups, and
 /// rows keyed by something other than time.
@@ -32,6 +35,8 @@ impl Tier {
             Tier::Meta
         } else if DETAIL_TABLES.contains(&table) {
             Tier::Detail
+        } else if table == "logs" {
+            Tier::Logs
         } else {
             Tier::Core
         }
@@ -42,9 +47,74 @@ impl Tier {
             Tier::Meta => "",
             Tier::Core => "core",
             Tier::Detail => "detail",
+            Tier::Logs => "logs",
         }
     }
+
+    /// Can a file of this tier hold rows of `table`? Core files also hold the
+    /// exemplars' child rows, and detail files the logs written before logs
+    /// had files of their own.
+    pub fn holds(self, table: &str) -> bool {
+        match (self, Tier::of(table)) {
+            (Tier::Meta, t) => t == Tier::Meta,
+            (Tier::Core, t) => t != Tier::Meta,
+            (Tier::Detail, t) => matches!(t, Tier::Detail | Tier::Logs),
+            (Tier::Logs, t) => t == Tier::Logs,
+        }
+    }
+
+    /// Days a file of this tier covers, from the day it is named after.
+    pub fn span_days(self) -> i64 {
+        if self == Tier::Logs { 7 } else { 1 }
+    }
+
+    /// The name of the file that holds `day`: the day itself, or the Monday
+    /// of its week. A year of daily log files would not fit
+    /// SQLITE_MAX_ATTACHED next to the other tiers.
+    pub fn file_day(self, day: &str) -> String {
+        if self != Tier::Logs {
+            return day.to_string();
+        }
+        // 1970-01-01 was a Thursday.
+        let days = crate::time::parse_db_time(&format!("{day} 00:00:00")).unwrap_or(0).div_euclid(86_400_000_000);
+        super::writer::shift_day(day, -(days + 3).rem_euclid(7))
+    }
+
+    /// The last day the file named `day` can hold rows of.
+    pub fn last_day(self, day: &str) -> String {
+        super::writer::shift_day(day, self.span_days() - 1)
+    }
 }
+
+/// A week's log file past this size takes no new days: the disk budget
+/// deletes whole files and never today's, so a server that logs gigabytes a
+/// day needs them smaller than a week.
+pub const LOG_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Log files stay weekly from this many files on, whatever their size: a
+/// reader attaches every one (SQLITE_MAX_ATTACHED is 125).
+const MANY_FILES: usize = 90;
+
+/// The log file `day`'s rows go to: the newest of its week that starts by
+/// then, a new one from `day` on when that is over `full` bytes, or the
+/// week's first.
+pub fn log_file(dir: &Path, day: &str, full: u64) -> String {
+    let monday = Tier::Logs.file_day(day);
+    match days(dir, Tier::Logs).into_iter().rfind(|d| *d >= monday && d.as_str() <= day) {
+        Some(d) if d == day => d,
+        Some(d) => {
+            let path = day_path(dir, Tier::Logs, &d);
+            let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            let roll = size(&path).max(size(&wal(&path))) >= full && all_files(dir).len() < MANY_FILES;
+            if roll { day.to_string() } else { d }
+        }
+        None => monday,
+    }
+}
+
+/// The tiers whose files are named after a day, in the order `all_files`
+/// lists them.
+pub const DAY_TIERS: [Tier; 3] = [Tier::Core, Tier::Detail, Tier::Logs];
 
 /// The column that decides a day-file row's UTC day.
 pub fn day_column(table: &str) -> &'static str {
@@ -148,10 +218,10 @@ pub fn days(dir: &Path, tier: Tier) -> Vec<String> {
     out
 }
 
-/// meta, then core days, then detail days (oldest first within a tier).
+/// meta, then core days, detail days and log weeks (oldest first within a tier).
 pub fn all_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![meta_path(dir)];
-    for tier in [Tier::Core, Tier::Detail] {
+    for tier in DAY_TIERS {
         out.extend(days(dir, tier).into_iter().map(|d| day_path(dir, tier, &d)));
     }
     out
@@ -259,6 +329,7 @@ mod tests {
             assert!(schema::schema().tables.contains_key(*t), "{t}");
         }
         assert_eq!(Tier::of("queries"), Tier::Detail);
+        assert_eq!(Tier::of("logs"), Tier::Logs);
         assert_eq!(Tier::of("exceptions"), Tier::Core);
         assert_eq!(Tier::of("rollups"), Tier::Meta);
     }
@@ -268,5 +339,25 @@ mod tests {
         assert_eq!(day_of("2026-10-14 23:59:59.123456"), Some("2026-10-14"));
         assert_eq!(day_of("2026-10-1"), None);
         assert_eq!(day_of("../../etc/pas"), None);
+    }
+
+    #[test]
+    fn logs_go_to_their_week_and_a_full_file_ends_early() {
+        // 2026-10-12 is a Monday.
+        for (day, file) in [("2026-10-11", "2026-10-05"), ("2026-10-12", "2026-10-12"), ("2026-10-18", "2026-10-12"), ("2027-01-01", "2026-12-28")] {
+            assert_eq!(Tier::Logs.file_day(day), file);
+        }
+        assert_eq!(Tier::Detail.file_day("2026-10-14"), "2026-10-14");
+        let dir = std::env::temp_dir().join(format!("rw-layout-logs-{}", crate::control::base58(8)));
+        assert_eq!(log_file(&dir, "2026-10-14", 1), "2026-10-12", "none yet");
+        open_or_create(&day_path(&dir, Tier::Logs, "2026-10-12")).unwrap();
+        assert_eq!(log_file(&dir, "2026-10-14", LOG_FILE_BYTES), "2026-10-12");
+        assert_eq!(log_file(&dir, "2026-10-14", 1), "2026-10-14", "full");
+        assert_eq!(log_file(&dir, "2026-10-12", 1), "2026-10-12", "its own day stays together");
+        open_or_create(&day_path(&dir, Tier::Logs, "2026-10-14")).unwrap();
+        assert_eq!(log_file(&dir, "2026-10-16", LOG_FILE_BYTES), "2026-10-14");
+        assert_eq!(log_file(&dir, "2026-10-13", LOG_FILE_BYTES), "2026-10-12", "a late row");
+        assert_eq!(log_file(&dir, "2026-10-19", 1), "2026-10-19", "the next week");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

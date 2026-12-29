@@ -10,7 +10,8 @@
 //! `rowid IN (...)` and snippet() working.
 //!
 //! Detail tables read the detail files *and* the core files, which hold the
-//! exemplars' child rows once a detail day is gone (exemplars.rs).
+//! exemplars' child rows once a detail day is gone (exemplars.rs). Logs read
+//! their own weekly files and both of those (Tier::holds).
 //!
 //! INDEXED BY / NOT INDEXED cannot name a view; `strip_index_hints` removes
 //! them, and each branch's planner picks its own index.
@@ -111,14 +112,13 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
     let generation = schema_generation();
     // Until the views are built, which reads every file's schema.
     let _opening = layout::opening();
+    let order = layout::all_files(dir);
     let meta = layout::meta_path(dir);
-    let core = layout::days(dir, Tier::Core);
-    let detail = layout::days(dir, Tier::Detail);
     let uri = |p: &Path| format!("file:{}?mode=ro", p.display().to_string().replace('?', "%3f").replace('#', "%23"));
     conn.execute("ATTACH DATABASE ?1 AS m", [uri(&meta)])?;
     let mut attached = vec![meta];
-    let mut core_aliases = Vec::new();
-    let mut detail_aliases = Vec::new();
+    // The day files' aliases, in the order a view reads them.
+    let mut aliases: Vec<(Tier, String)> = Vec::new();
     // A day file deleted (retention, the disk budget) after it was listed
     // fails to attach: it is skipped, as if listed a moment later.
     let attach = |alias: &str, p: &Path| match conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [uri(p)]) {
@@ -126,34 +126,31 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
         Err(_) if !p.exists() => Ok(false),
         Err(e) => Err(e),
     };
-    for (i, d) in core.iter().enumerate() {
-        let p = layout::day_path(dir, Tier::Core, d);
-        if attach(&format!("c{i}"), &p)? {
-            core_aliases.push(format!("c{i}"));
-            attached.push(p);
+    for tier in READ_ORDER {
+        for (i, d) in layout::days(dir, tier).iter().enumerate() {
+            let p = layout::day_path(dir, tier, d);
+            let alias = format!("{}{i}", alias_letter(tier));
+            if attach(&alias, &p)? {
+                aliases.push((tier, alias));
+                attached.push(p);
+            }
         }
     }
-    for (i, d) in detail.iter().enumerate() {
-        let p = layout::day_path(dir, Tier::Detail, d);
-        if attach(&format!("d{i}"), &p)? {
-            detail_aliases.push(format!("d{i}"));
-            attached.push(p);
-        }
-    }
+    // As `wanted` lists them, for `refresh` to compare.
+    attached.sort_by_key(|p| order.iter().position(|o| o == p));
     // mmap per attached file, as the single-file reader does (pool.rs). Each
     // attached file has its own page cache, so the budget is split over
     // them: 4 MB apiece was 62 MB per pooled reader on a 30-day tenant
     // (docs/PERF.md, "Bounded memory").
-    let kib = (CACHE_KIB / (1 + core_aliases.len() + detail_aliases.len()) as i64).max(MIN_FILE_CACHE_KIB);
-    for a in std::iter::once(&"m".to_string()).chain(&core_aliases).chain(&detail_aliases) {
+    let kib = (CACHE_KIB / (1 + aliases.len()) as i64).max(MIN_FILE_CACHE_KIB);
+    for a in std::iter::once("m").chain(aliases.iter().map(|(_, a)| a.as_str())) {
         conn.execute_batch(&format!("PRAGMA \"{a}\".mmap_size = 17179869184; PRAGMA \"{a}\".cache_size = -{kib};"))?;
     }
+    let sources = |table: &str| -> Vec<&String> {
+        if Tier::of(table) == Tier::Meta { vec![] } else { aliases.iter().filter(|(t, _)| t.holds(table)).map(|(_, a)| a).collect() }
+    };
     for table in tables() {
-        let sources: Vec<&String> = match Tier::of(table) {
-            Tier::Meta => vec![],
-            Tier::Core => core_aliases.iter().collect(),
-            Tier::Detail => detail_aliases.iter().chain(&core_aliases).collect(),
-        };
+        let sources = sources(table);
         let sql = if Tier::of(table) == Tier::Meta || sources.is_empty() {
             // No day file yet: the (empty) table in meta keeps the columns.
             format!("CREATE TEMP VIEW \"{table}\" AS SELECT * FROM m.\"{table}\"")
@@ -167,11 +164,7 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
     // hint on every branch, so the per-day plan is the one the hint picks
     // in a single file (see `rewrite_index_hints`).
     for (table, hint) in HINTED {
-        let sources: Vec<&String> = match Tier::of(table) {
-            Tier::Meta => vec![],
-            Tier::Core => core_aliases.iter().collect(),
-            Tier::Detail => detail_aliases.iter().chain(&core_aliases).collect(),
-        };
+        let sources = sources(table);
         let h = hint.map_or("NOT INDEXED".to_string(), |i| format!("INDEXED BY {i}"));
         // An index this server adds (schema::ADDED_INDEXES) is missing from
         // files made before it and not yet migrated: their branch goes
@@ -188,7 +181,7 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
         let parts: Vec<String> = if sources.is_empty() { vec![branch("m")?] } else { sources.iter().map(|a| branch(a)).collect::<rusqlite::Result<_>>()? };
         conn.execute_batch(&format!("CREATE TEMP VIEW \"{}\" AS {}", hinted_view(table, *hint), parts.join(" UNION ALL ")))?;
     }
-    let fts_sources: Vec<&String> = detail_aliases.iter().chain(&core_aliases).collect();
+    let fts_sources = sources("logs");
     let fts = if fts_sources.is_empty() {
         "SELECT rowid AS rowid, \"logs_fts\" AS \"logs_fts\", message FROM m.\"logs_fts\"".to_string()
     } else {
@@ -200,6 +193,19 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
     };
     conn.execute_batch(&format!("CREATE TEMP VIEW \"logs_fts\" AS {fts}"))?;
     Ok((attached, generation))
+}
+
+/// The order a view reads its files in.
+const READ_ORDER: [Tier; 3] = [Tier::Logs, Tier::Detail, Tier::Core];
+
+/// The first letter of an attached file's alias (`c3`, `d0`, `l1`).
+fn alias_letter(tier: Tier) -> char {
+    match tier {
+        Tier::Meta => 'm',
+        Tier::Core => 'c',
+        Tier::Detail => 'd',
+        Tier::Logs => 'l',
+    }
 }
 
 /// Every gem table a page can read (meta and day tables alike).
@@ -215,7 +221,8 @@ pub fn is_union(conn: &Connection) -> bool {
 }
 
 /// One attached day file a table's rows can be in: its schema alias (`c3`,
-/// `d0`) and its day (`YYYY-MM-DD`, from the file name).
+/// `d0`, `l1`) and its day (`YYYY-MM-DD`, from the file name; the first of
+/// the week for a log file).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Branch {
     pub alias: String,
@@ -223,8 +230,20 @@ pub struct Branch {
     pub tier: Tier,
 }
 
+impl Branch {
+    /// The last day the file covers.
+    pub fn last_day(&self) -> String {
+        self.tier.last_day(&self.day)
+    }
+
+    /// Does the file cover a day of [from_day, to_day]?
+    fn touches(&self, from_day: &str, to_day: &str) -> bool {
+        self.day.as_str() <= to_day && self.last_day().as_str() >= from_day
+    }
+}
+
 /// The attached day files `table` reads from, as its view unions them
-/// (detail tables: the detail files, then the core files). Empty for a meta
+/// (READ_ORDER; core files hold the exemplars of detail tables). Empty for a meta
 /// table, or before any day file exists.
 pub fn branches(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Branch>> {
     let tier = Tier::of(table);
@@ -239,19 +258,15 @@ pub fn branches(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Branch>>
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let t = match alias.as_bytes().first() {
-                Some(b'c') => Tier::Core,
-                Some(b'd') => Tier::Detail,
-                _ => return None,
-            };
-            if !alias[1..].bytes().all(|b| b.is_ascii_digit()) || (t == Tier::Detail && tier != Tier::Detail) {
+            let t = READ_ORDER.into_iter().find(|t| alias.starts_with(alias_letter(*t)))?;
+            if !alias[1..].bytes().all(|b| b.is_ascii_digit()) || !t.holds(table) {
                 return None;
             }
             let day = Path::new(&file).file_stem()?.to_str()?.to_string();
             Some(Ok(Branch { alias, day, tier: t }))
         })
         .collect::<rusqlite::Result<_>>()?;
-    files.sort_by_key(|b| (b.tier != Tier::Detail, b.alias[1..].parse::<usize>().unwrap_or(0)));
+    files.sort_by_key(|b| (READ_ORDER.iter().position(|t| *t == b.tier), b.alias[1..].parse::<usize>().unwrap_or(0)));
     Ok(files)
 }
 
@@ -269,7 +284,7 @@ pub fn within(files: Vec<Branch>, table: &str, (lo, hi): (i64, i64)) -> Vec<Bran
     }
     let (from_day, to_day) = (crate::time::quoted_date_micros(lo)[..10].to_string(), crate::time::quoted_date_micros(hi)[..10].to_string());
     let newest = files.iter().max_by(|a, b| a.day.cmp(&b.day)).cloned();
-    let kept: Vec<Branch> = files.into_iter().filter(|f| f.day >= from_day && f.day <= to_day).collect();
+    let kept: Vec<Branch> = files.into_iter().filter(|f| f.touches(&from_day, &to_day)).collect();
     if kept.is_empty() { newest.into_iter().collect() } else { kept }
 }
 
@@ -312,7 +327,7 @@ pub fn per_file(
         .iter()
         .map(|f| {
             all.extend_from_slice(binds);
-            format!("SELECT * FROM ({})", branch(f, f.day > from_day && f.day < to_day, &pair_fts(cond_sql, &f.alias)))
+            format!("SELECT * FROM ({})", branch(f, f.day > from_day && f.last_day() < to_day, &pair_fts(cond_sql, &f.alias)))
         })
         .collect();
     Ok(Some((parts.join(" UNION ALL "), all)))
@@ -414,7 +429,7 @@ fn aggregate_over(
         .enumerate()
         .map(|(k, f)| {
             let index = match (&hint, &days) {
-                (Some(h), Some((from_day, to_day))) => Some(if f.day >= *from_day && f.day <= *to_day { h.inside } else { h.outside }),
+                (Some(h), Some((from_day, to_day))) => Some(if f.touches(from_day, to_day) { h.inside } else { h.outside }),
                 _ => None,
             };
             let added = |i: &str| crate::schema::ADDED_INDEXES.iter().any(|(a, _)| *a == i);
@@ -479,7 +494,7 @@ pub fn rewrite_index_hints(sql: &str) -> std::borrow::Cow<'_, str> {
     }
     // A hint on an attached file's own table (`c3.executions`, unquoted)
     // is meant for that file and kept: masked while the views' hints go.
-    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b([cd]\d+\.\w+) INDEXED BY").unwrap());
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b([cdl]\d+\.\w+) INDEXED BY").unwrap());
     let masked = FILE.replace_all(sql, "$1 \u{1}BY");
     let rewritten = RE.replace_all(&masked, |c: &regex::Captures<'_>| {
         let table = &c[1];
@@ -598,6 +613,40 @@ mod tests {
         open_or_create(&day_path(&dir, Tier::Core, "2026-10-15")).unwrap();
         assert!(refresh(&conn, &dir, &mut attached).unwrap());
         assert_eq!(attached.0.len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Logs are read from their weekly files, from the detail files they
+    /// were in before those and from the exemplars in core; a window reads
+    /// only the files that can hold its days.
+    #[test]
+    fn logs_are_read_from_every_file_that_can_hold_them() {
+        let dir = std::env::temp_dir().join(format!("rw-reader-logs-{}", crate::control::base58(8)));
+        open_or_create(&meta_path(&dir)).unwrap();
+        for (id, tier, file, at) in [
+            (1, Tier::Core, "2026-10-01", "2026-10-01 10:00:00"),
+            (2, Tier::Detail, "2026-10-10", "2026-10-10 10:00:00"),
+            (3, Tier::Logs, "2026-10-05", "2026-10-11 10:00:00"),
+            (4, Tier::Logs, "2026-10-12", "2026-10-14 10:00:00"),
+        ] {
+            let c = open_or_create(&day_path(&dir, tier, file)).unwrap();
+            c.execute("INSERT INTO logs (id, level, message, occurred_at) VALUES (?, 'info', 'hello', ?)", rusqlite::params![id, at]).unwrap();
+            c.execute("INSERT INTO logs_fts (rowid, message) SELECT id, message FROM logs", []).unwrap();
+        }
+        let (conn, mut attached) = open(&dir).unwrap();
+        assert_eq!(attached.0, wanted(&dir));
+        let generation = attached.1;
+        assert!(!refresh(&conn, &dir, &mut attached).unwrap() || attached.1 != generation);
+        let ids = |sql: &str| -> Vec<i64> { conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        assert_eq!(ids("SELECT id FROM logs ORDER BY id"), vec![1, 2, 3, 4]);
+        assert_eq!(ids("SELECT id FROM logs WHERE id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH 'hello') ORDER BY id"), vec![1, 2, 3, 4]);
+        // Sunday 10-11 is in the file named after Monday 10-05.
+        let at = |s: &str| crate::time::parse_db_time(s).unwrap();
+        let day = (at("2026-10-11 00:00:00"), at("2026-10-11 23:59:59"));
+        let files: Vec<String> = within(branches(&conn, "logs").unwrap(), "logs", day).into_iter().map(|b| b.day).collect();
+        assert_eq!(files, vec!["2026-10-05"]);
+        assert!(branches(&conn, "queries").unwrap().iter().all(|b| b.tier != Tier::Logs));
+        assert!(branches(&conn, "executions").unwrap().iter().all(|b| b.tier == Tier::Core));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

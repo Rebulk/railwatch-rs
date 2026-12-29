@@ -7,6 +7,10 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- Logs are kept as long as requests, or longer with
+  `RAILWATCH_LOG_RETENTION_DAYS` (up to 180). They have files of their own
+  now, and `RAILWATCH_MAX_DATA_BYTES` deletes them last. Until now they went
+  with the queries, after 7 days or as soon as the disk budget was reached.
 - Railwatch keeps an audit trail of who changed access to it: sign-ins, API
   tokens, members, invitations, integrations and ingest tokens, with the
   person, address, request and time. Changes written straight to the

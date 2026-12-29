@@ -7,6 +7,7 @@
 //! tenants/<slug>/meta.sqlite3.zst       each per-day tenant's meta, every pass
 //! tenants/<slug>/core/<day>.sqlite3.zst a closed day file, uploaded once
 //! tenants/<slug>/detail/<day>.sqlite3.zst
+//! tenants/<slug>/logs/<monday>.sqlite3.zst
 //! tenants/<slug>.sqlite3.zst            a single-file (Rails layout) tenant, hourly
 //! ```
 //!
@@ -330,9 +331,9 @@ fn backup_environment(
             }
         };
         let mut new_days = Vec::new();
-        for tier in [Tier::Core, Tier::Detail] {
+        for tier in layout::DAY_TIERS {
             for day in layout::days(path, tier) {
-                if !closed(&day, now_micros) {
+                if !closed(&tier.last_day(&day), now_micros) {
                     continue;
                 }
                 let file = layout::day_path(path, tier, &day);
@@ -416,7 +417,7 @@ pub fn restore(s3: &S3, data_dir: &Path) -> Result<Restored, String> {
         let target = match rest.split('/').collect::<Vec<_>>().as_slice() {
             [slug] => tenants.join(format!("{slug}.sqlite3")),
             [slug, "meta"] => layout::meta_path(&tenants.join(slug)),
-            [slug, tier @ ("core" | "detail"), day] => {
+            [slug, tier @ ("core" | "detail" | "logs"), day] => {
                 let (day, ex) = match day.strip_suffix(".ex") {
                     Some(d) => (d, true),
                     None => (*day, false),

@@ -7,8 +7,9 @@
 //! behaviour):
 //!
 //! - `max_data_bytes`: telemetry may use this much. Over it, whole day files
-//!   go, oldest first: detail days (queries, logs, cache, views, spans) of
-//!   every environment, then core days (executions, exceptions, ...). Never
+//!   go, oldest first: detail days (queries, cache, views, spans) of every
+//!   environment, then core days (executions, exceptions, ...), then log
+//!   weeks. Never
 //!   today's files, meta (rollups, receipts) or the control DB, so charts,
 //!   issues and alerts outlive the raw rows. No exemplars are copied: the
 //!   point is to free space.
@@ -235,6 +236,7 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
 pub struct Trimmed {
     pub detail_files: usize,
     pub core_files: usize,
+    pub log_files: usize,
     pub bytes: u64,
     /// Per environment directory name (its slug): the newest core day
     /// deleted, everything up to whose end is gone.
@@ -347,6 +349,11 @@ fn water_level(used: &[u64], max_bytes: u64) -> u64 {
 /// share afterwards (only today's files left) are in `Trimmed::over`.
 /// Without owners every directory is one account: oldest detail day across
 /// environments first, then core days.
+///
+/// Log weeks go last: they are normally a few MB beside GBs of core, so
+/// deleting them frees nothing worth having. Where an environment's logs are
+/// more than its core, they take their turn by age among the core days
+/// instead, or its requests would all go to make room for its logs.
 pub fn trim(tenants_dir: &Path, max_bytes: u64, today: &str) -> rusqlite::Result<Trimmed> {
     trim_fair(tenants_dir, max_bytes, today, None)
 }
@@ -373,18 +380,29 @@ pub fn trim_fair(tenants_dir: &Path, max_bytes: u64, today: &str, owners: Option
         water_level(&owned, max_bytes.saturating_sub(by.get(&UNOWNED).copied().unwrap_or(0)))
     };
     // Each account's deletable days, in deletion order: detail days oldest
-    // first across its environments, then core days.
+    // first across its environments, then core days, then log weeks.
     let mut queue: std::collections::BTreeMap<i64, std::collections::VecDeque<(Tier, String, PathBuf)>> = Default::default();
-    for tier in [Tier::Detail, Tier::Core] {
-        let mut days: Vec<(i64, String, PathBuf)> = Vec::new();
-        for (slug, _, dir) in &per {
-            let Some(dir) = dir else { continue };
-            days.extend(layout::days(dir, tier).into_iter().filter(|d| d.as_str() < today).map(|d| (account(slug), d, dir.clone())));
+    let bytes = |dir: &Path, tier: Tier| layout::days(dir, tier).iter().map(|d| file_bytes(&layout::day_path(dir, tier, d))).sum::<u64>();
+    // (turn, last day covered, ...): sorted, the order they go in.
+    let mut days: Vec<(u8, String, Tier, String, i64, PathBuf)> = Vec::new();
+    for (slug, _, dir) in &per {
+        let Some(dir) = dir else { continue };
+        let heavy_logs = bytes(dir, Tier::Logs) > bytes(dir, Tier::Core);
+        for (turn, tier) in [(0, Tier::Detail), (1, Tier::Core), (if heavy_logs { 1 } else { 2 }, Tier::Logs)] {
+            let names = layout::days(dir, tier);
+            for (i, day) in names.iter().enumerate() {
+                // A log file ends where the next one starts (layout::log_file).
+                let next = names.get(i + 1).map(|n| super::writer::shift_day(n, -1));
+                let last = next.into_iter().chain([tier.last_day(day)]).min().unwrap_or_default();
+                if last.as_str() < today {
+                    days.push((turn, last, tier, day.clone(), account(slug), dir.clone()));
+                }
+            }
         }
-        days.sort();
-        for (acct, day, dir) in days {
-            queue.entry(acct).or_default().push_back((tier, day, dir));
-        }
+    }
+    days.sort();
+    for (_, _, tier, day, acct, dir) in days {
+        queue.entry(acct).or_default().push_back((tier, day, dir));
     }
     while used > max_bytes {
         // Unowned days first; then the account furthest over its share that
@@ -402,14 +420,14 @@ pub fn trim_fair(tenants_dir: &Path, max_bytes: u64, today: &str, owners: Option
         };
         let (tier, day, dir) = queue.get_mut(&acct).unwrap().pop_front().unwrap();
         // A core day goes with its detail day, which may be gone already.
-        let detail = layout::day_path(&dir, Tier::Detail, &day);
-        if tier == Tier::Core || detail.exists() {
+        let file = layout::day_path(&dir, if tier == Tier::Logs { Tier::Logs } else { Tier::Detail }, &day);
+        if tier == Tier::Core || file.exists() {
             let meta: Connection = crate::tenants::open_tenant(&layout::meta_path(&dir))?;
             meta.execute_batch("BEGIN IMMEDIATE")?;
             // `used` counts files as file_bytes does, which can be more
             // than their length today (a WAL not yet checkpointed).
-            let mut counted = file_bytes(&detail);
-            let mut freed = super::retention::remove(&detail);
+            let mut counted = file_bytes(&file);
+            let mut freed = super::retention::remove(&file);
             if tier == Tier::Core {
                 let core = layout::day_path(&dir, Tier::Core, &day);
                 counted += file_bytes(&core);
@@ -420,6 +438,8 @@ pub fn trim_fair(tenants_dir: &Path, max_bytes: u64, today: &str, owners: Option
                     None => out.core_through.push((slug, day.clone())),
                 }
                 out.core_files += 1;
+            } else if tier == Tier::Logs {
+                out.log_files += 1;
             } else {
                 out.detail_files += 1;
             }
@@ -473,11 +493,12 @@ fn check_with(budget: &Budget, data_dir: &Path, tenants_dir: &Path, state: &Stat
                 // Ingest waiting on this pass goes on now; closing handles
                 // (on_trim) only matters to the floor.
                 state.passed.notify_waiters();
-                if t.detail_files + t.core_files > 0 {
+                if t.detail_files + t.core_files + t.log_files > 0 {
                     tracing::warn!(
                         max_data_bytes = budget.max_data_bytes,
                         detail_files = t.detail_files,
                         core_files = t.core_files,
+                        log_files = t.log_files,
                         bytes = t.bytes,
                         used = t.used,
                         "telemetry over max_data_bytes: deleted the oldest day files"
@@ -596,6 +617,38 @@ mod tests {
 
     fn left(root: &Path, slug: &str, tier: Tier) -> Vec<String> {
         layout::days(&root.join(slug), tier)
+    }
+
+    /// Logs outlive the requests under the budget, unless they are most of
+    /// the data; the file that holds today stays either way.
+    #[test]
+    fn log_files_go_last_unless_they_are_the_bulk() {
+        let root = tenants("logs");
+        let pad = |slug: &str, day: &str, bytes: usize| {
+            let c = open_or_create(&day_path(&root.join(slug), Tier::Logs, day)).unwrap();
+            c.execute_batch(&format!("CREATE TABLE pad (b BLOB); INSERT INTO pad VALUES (zeroblob({bytes})); PRAGMA wal_checkpoint(TRUNCATE);")).unwrap();
+        };
+        // 2026-10-14 is a Wednesday. b's logs outweigh its five core days,
+        // and its week was split on the 13th for its size.
+        for day in ["2026-09-28", "2026-10-05", "2026-10-12"] {
+            pad("a", day, 1000);
+        }
+        for day in ["2026-09-28", "2026-10-05", "2026-10-12", "2026-10-13"] {
+            pad("b", day, 3_000_000);
+        }
+        let (total, _) = usage(&root);
+        let detail = 8 * file_bytes(&day_path(&root.join("a"), Tier::Detail, "2026-10-10"));
+        // Every old detail day and a little more: b's oldest log file.
+        let t = trim(&root, total - detail - 1, "2026-10-14").unwrap();
+        assert_eq!((t.detail_files, t.core_files, t.log_files), (8, 0, 1));
+        assert_eq!(left(&root, "b", Tier::Logs), vec!["2026-10-05", "2026-10-12", "2026-10-13"]);
+        assert_eq!(left(&root, "a", Tier::Logs).len(), 3);
+        // All that may go: the files that can still take today's logs stay.
+        let t = trim(&root, 1, "2026-10-14").unwrap();
+        assert_eq!((t.core_files, t.log_files), (8, 4));
+        assert_eq!(left(&root, "a", Tier::Logs), vec!["2026-10-12"]);
+        assert_eq!(left(&root, "b", Tier::Logs), vec!["2026-10-13"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Measuring a database leaves SQLite's locks on it: without them another

@@ -154,6 +154,7 @@ pub fn prune_days(
         environment = env,
         detail_files = p.detail_files,
         core_files = p.core_files,
+        log_files = p.log_files,
         bytes = p.bytes,
         exemplar_executions = p.exemplar_executions,
         exemplar_rows = p.exemplar_rows,

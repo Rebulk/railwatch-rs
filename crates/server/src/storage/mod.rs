@@ -5,7 +5,8 @@
 //! ```text
 //! telemetry/<slug>/meta.sqlite3            long-lived rows (rollups, receipts, people, ...)
 //! telemetry/<slug>/core/2026-10-14.sqlite3 executions, exceptions, ... of one UTC day
-//! telemetry/<slug>/detail/2026-10-14.sqlite3 queries, cache events, views, logs, spans of that day
+//! telemetry/<slug>/detail/2026-10-14.sqlite3 queries, cache events, views, spans of that day
+//! telemetry/<slug>/logs/2026-10-12.sqlite3 log lines of the week from that Monday
 //! ```
 //!
 //! Every file is a complete gem-schema tenant file (same DDL, same
