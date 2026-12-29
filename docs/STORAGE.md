@@ -44,7 +44,9 @@ index) and the aggregates (`reader::aggregate`); docs/PERF.md, "Slow
 dashboard pages". Readers re-attach when a day file appears or is deleted (checked on
 pool checkout). `SQLITE_MAX_ATTACHED` is raised to 125
 (`.cargo/config.toml`): 90 days x 2 tiers would not fit, but detail is 7
-days, so 30-day retention is 1 + 30 + 7 = 38 files, 90 days 98.
+days and logs are weekly. Counting the day or week each tier is part way
+through, 30-day retention is 1 meta + 31 core + 8 detail + 6 logs = 46 files,
+90 days 1 + 91 + 8 + 14 = 114, and 90 days with 168 of logs 125.
 
 **Slugs are never reused** (GA review 2026-11-19, T1). The environment's
 slug names its telemetry directory, its source maps
