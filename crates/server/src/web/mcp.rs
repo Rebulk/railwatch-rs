@@ -2090,6 +2090,9 @@ impl Mcp<'_> {
             db::merge_into(&mut v, "dropped_records", detail["dropped_records"].clone());
             db::merge_into(&mut v, "dropped_bytes", detail.get("dropped_bytes").cloned().unwrap_or(Value::Null));
         }
+        if let Some(n) = details_omitted(&detail) {
+            db::merge_into(&mut v, "details_omitted", Value::from(n));
+        }
         db::merge_into(&mut v, "summary", summary);
         let (timeline, page) = timeline_page(&entries, a)?;
         db::merge_into(&mut v, "timeline", timeline);
@@ -2897,6 +2900,12 @@ fn split_semicolons(s: &str) -> Vec<&str> {
     v
 }
 
+/// How many child records the app chose not to send with this execution
+/// (`railwatch_sample_details`); None for one that sent them.
+fn details_omitted(detail: &Value) -> Option<i64> {
+    detail.get("details_omitted").and_then(Value::as_i64).filter(|n| *n > 0)
+}
+
 /// Execution#timeline: every child's timeline_entry, sorted by offset, with
 /// what the summary reads besides each row's JSON.
 fn execution_timeline(conn: &Connection, eid: &str, start: i64) -> rusqlite::Result<Vec<mcp_summary::Entry>> {
@@ -3020,6 +3029,7 @@ fn execution_facts(conn: &Connection, exe: &Rec) -> rusqlite::Result<ExecutionFa
         n_plus_ones: &n_plus_ones,
         warnings,
         dropped_records: dropped,
+        details_omitted: details_omitted(&detail),
         has_profile,
     });
     Ok(ExecutionFacts { entries, summary, detail, dropped })
@@ -4286,6 +4296,20 @@ mod tests {
         assert_eq!(v["profile"]["frames"][0]["frame"], "Net::HTTP#request");
         assert!(v["answer"].as_str().unwrap().ends_with("profile.frames shows which methods that time is in."));
         assert_eq!(f.tool("explain_route", json!({"route": "GET /nope"}))["error"], "route not found");
+
+        // A run recorded without its details is left out of the averages,
+        // and says why its own timeline is empty.
+        conn.execute(
+            "INSERT INTO executions (execution_id, kind, name, route, group_hash, status, occurred_at, duration, detail) \
+             VALUES ('e-thin', 'request', 'GET /:org_slug/invoicing(.:format)', '/:org_slug/invoicing(.:format)', 'route_invoicing', 200, ?1, 69559, '{\"details_omitted\":18}')",
+            [qt(NOW - 200_000_000)],
+        )
+        .unwrap();
+        let v = f.tool("explain_route", json!({"group_hash": "route_invoicing"}));
+        assert_eq!((v["sampled_requests"].as_i64(), v["queries_per_request"].as_f64()), (Some(4), Some(619.5)));
+        let thin = f.tool("get_execution", json!({"execution_id": "e-thin"}));
+        assert_eq!(thin["details_omitted"], 18);
+        assert!(thin["summary"].to_string().contains("18 child records were not sent"), "{}", thin["summary"]);
     }
 
     /// `n` requests of the invoicing route on `deploy`, from `at` back one

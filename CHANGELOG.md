@@ -11,6 +11,9 @@ tag is a release candidate (marked pre-release, not "latest", so
   successful backup, one a day while it lasts, and one when they work again.
   No alert rule is needed. A server with several accounts names the one to
   tell in `RAILWATCH_OPERATOR_ACCOUNT`.
+- Requests recorded without their details (`railwatch_sample_details` in the
+  gem) say so on their page and in `get_execution`, and `explain_route`
+  works from the ones that kept theirs.
 - Quota alerts ("reached 80% of its monthly event quota") are sent only when
   the server enforces the quota. Without `RAILWATCH_ENFORCE_QUOTA=1` nothing
   is turned away, so there is nothing to warn about.
