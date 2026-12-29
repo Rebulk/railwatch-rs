@@ -48,6 +48,12 @@ const USAGE: &str = "usage:
   railwatch env create <slug> [--retention-days N]
   railwatch env import <slug> <token_digest> [--retention-days N]
   railwatch env sentry-token <slug>      mint or rotate a Sentry envelope DSN key for <slug>
+  railwatch token list
+  railwatch token create <name> --user EMAIL --account SLUG --reason TEXT [--scopes mcp,read]
+                         [--role member|admin] [--expires-days N | --no-expiry]
+                         prints the token once, on stdout; read-only, member, 90 days unless said
+  railwatch token revoke <id> --reason TEXT
+                         the reason goes into the audit trail with the change
   railwatch import-rails --primary <production.sqlite3> --telemetry-dir <dir>
                          (set ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY and ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT
                           for encrypted settings, plus ACTIVE_RECORD_ENCRYPTION_PREVIOUS_KEYS for rotated keys)
@@ -294,6 +300,12 @@ fn main() -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+        ["token", "list"] => token_list(),
+        ["token", "create", name, rest @ ..] => token_create(name, rest),
+        ["token", "revoke", id, rest @ ..] => match (id.parse(), rest) {
+            (Ok(id), ["--reason", reason]) => token_revoke(id, reason),
+            _ => usage(),
+        },
         ["version" | "--version" | "-V"] => {
             println!("railwatch {}", railwatch_server::VERSION);
             ExitCode::SUCCESS
@@ -309,6 +321,85 @@ fn main() -> ExitCode {
         }
         _ => usage(),
     }
+}
+
+fn token_list() -> ExitCode {
+    let cfg = config();
+    match control::list_api_tokens(&open_control(&cfg)) {
+        Ok(tokens) => {
+            for t in tokens {
+                // Names are typed by users: no control characters to a terminal.
+                println!("{}", client::terminal_safe(&t));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn token_create(name: &str, rest: &[&str]) -> ExitCode {
+    let mut new = control::OperatorToken { name, email: "", account: "", scopes: vec!["mcp".into(), "read".into()], role: "member", expires_days: Some(90) };
+    let mut reason = "";
+    let mut rest = rest.iter().copied();
+    while let Some(flag) = rest.next() {
+        if flag == "--no-expiry" {
+            new.expires_days = None;
+            continue;
+        }
+        let Some(value) = rest.next() else { return usage() };
+        match flag {
+            "--user" => new.email = value,
+            "--account" => new.account = value,
+            "--reason" => reason = value,
+            "--scopes" => new.scopes = value.split(',').map(str::to_string).collect(),
+            "--role" => new.role = value,
+            "--expires-days" => match value.parse().ok().filter(|n| (1..=3650).contains(n)) {
+                Some(n) => new.expires_days = Some(n),
+                None => return fail("--expires-days must be 1 to 3650"),
+            },
+            _ => return usage(),
+        }
+    }
+    if new.email.is_empty() || new.account.is_empty() {
+        return usage();
+    }
+    let cfg = config();
+    let control = open_control(&cfg);
+    match because("token create", reason, || control.tx(|tx| control::issue_operator_token(tx, &new))) {
+        Ok((id, token)) => {
+            eprintln!("railwatch: token {id} created; it is shown once");
+            println!("{token}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn token_revoke(id: i64, reason: &str) -> ExitCode {
+    let cfg = config();
+    let control = open_control(&cfg);
+    match because("token revoke", reason, || control.tx(|tx| Ok(control::revoke_api_token(tx, id)?))) {
+        Ok(true) => {
+            println!("revoked {id}");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => fail(format!("no active token {id}")),
+        Err(e) => fail(e),
+    }
+}
+
+/// Runs an operator's change with the reason they gave behind it in the
+/// audit trail, where a dashboard change has the person and the page.
+fn because<T>(command: &str, reason: &str, f: impl FnOnce() -> control::ModelResult<T>) -> Result<T, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("--reason is required: who asked for this, and why".into());
+    }
+    if reason.chars().count() > 300 || reason.chars().any(char::is_control) {
+        return Err("--reason must be one line of at most 300 characters".into());
+    }
+    let actor = railwatch_server::audit::Actor { request: format!("railwatch {command}: {reason}"), ..Default::default() };
+    railwatch_server::audit::on_thread(Some(actor), f).map_err(|e| e.to_string())
 }
 
 fn retention(rest: &[&str]) -> Option<i64> {

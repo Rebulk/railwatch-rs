@@ -18,6 +18,9 @@ tag is a release candidate (marked pre-release, not "latest", so
 - `security_summary` and `compare` read their two sides at the same time when
   readers are free, and `compare` no longer reads a day of other deploys'
   requests on each side.
+- `railwatch token list`, `create` and `revoke`: tokens for programs, made on
+  the server without a dashboard sign-in. A change needs a reason, which the
+  audit trail keeps.
 - Detector scans no longer hold the server's shared database connection while
   they read telemetry. On a large install that stopped sign-ins, MCP calls and
   `/up` for up to a minute and a half every ten minutes.

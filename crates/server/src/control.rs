@@ -1267,6 +1267,58 @@ pub fn issue_api_token(
     Ok((tx.last_insert_rowid(), raw))
 }
 
+/// A token made with `railwatch token create`, for a program that cannot
+/// sign in. Always for one account, and for a user who is in it.
+pub struct OperatorToken<'a> {
+    pub name: &'a str,
+    pub email: &'a str,
+    /// The account's slug.
+    pub account: &'a str,
+    pub scopes: Vec<String>,
+    /// It acts with at most this role (`api_tokens.role_ceiling`).
+    pub role: &'a str,
+    pub expires_days: Option<i64>,
+}
+
+pub fn issue_operator_token(tx: &Connection, new: &OperatorToken<'_>) -> ModelResult<(i64, String)> {
+    if new.name.chars().any(char::is_control) {
+        return invalid("name", "has control characters");
+    }
+    if !["admin", "member"].contains(&new.role) {
+        return invalid("role", "must be member or admin");
+    }
+    let Some(user) = find_user_by_email(tx, new.email)? else { return invalid("user", "does not exist") };
+    let Some(account) = tx.query_row("SELECT id FROM accounts WHERE slug = ?", [new.account], |r| r.get::<_, i64>(0)).optional()? else {
+        return invalid("account", "does not exist");
+    };
+    if membership_role(tx, account, user.id)?.is_none() {
+        return invalid("user", "is not in that account");
+    }
+    let expires = new.expires_days.map(|d| crate::time::quoted_date_micros(crate::time::now_micros() + d * 86_400_000_000));
+    let (id, token) = issue_api_token(tx, user.id, new.name, &new.scopes, Some(account), None, expires)?;
+    tx.execute("UPDATE api_tokens SET role_ceiling = ? WHERE id = ?", params![new.role, id])?;
+    Ok((id, token))
+}
+
+/// Whether an active token `id` was revoked.
+pub fn revoke_api_token(tx: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(tx.execute("UPDATE api_tokens SET revoked_at = ?1, updated_at = ?1 WHERE id = ?2 AND revoked_at IS NULL", params![now_db(), id])? == 1)
+}
+
+/// One line per token, for the operator. Never the token or its digest.
+pub fn list_api_tokens(control: &Control) -> rusqlite::Result<Vec<String>> {
+    control.with(|c| {
+        c.prepare(
+            "SELECT t.id || '  ' || t.name || '  user=' || COALESCE(u.email, '?') || '  account=' || COALESCE(a.slug, 'all') || '  scopes=' || t.scopes
+                    || '  role=' || COALESCE(t.role_ceiling, 'own') || '  created=' || t.created_at || '  last_used=' || COALESCE(t.last_used_at, 'never')
+                    || CASE WHEN t.revoked_at IS NOT NULL THEN '  REVOKED ' || t.revoked_at WHEN t.expires_at IS NULL THEN '  no expiry' ELSE '  expires=' || t.expires_at END
+             FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id LEFT JOIN accounts a ON a.id = t.account_id ORDER BY t.id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect()
+    })
+}
+
 /// A throwaway password for fixture users (random, so no credential is
 /// written into the source).
 #[cfg(test)]
