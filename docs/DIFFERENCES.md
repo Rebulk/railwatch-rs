@@ -757,6 +757,13 @@ events.
     keep their indexes until retention removes them.
     `compare.py` accepts exactly these sqlite_master rows. Not checked
     (no Rails container here): cross_open.sh against the new files.
+17. **`executions` has an index by path**, `idx_executions_paths`
+    (`schema::ADDED_INDEXES`; partial on `kind = 'request'`: the request's
+    path as an expression, `occurred_at`), for `path:` and `probe:`. Built
+    like #14's: new files at creation, closed days by the background pass. A
+    day without it is read through the request index and gives the same
+    rows. Rolling back is safe: an older release ignores it. Cost:
+    docs/PERF.md, "One path over a long window".
 
 ## Process
 

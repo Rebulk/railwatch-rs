@@ -894,6 +894,45 @@ compared and are the same.
   plan), and filters on fields only the request index holds (`path:`, `ip:`,
   `ua:`, `status:`) with no `user:` or `tenant:` beside them.
 
+## One path over a long window (from the section above)
+
+`path:` and `probe:` had only the request index to read, all of it for the
+window: 1 GB for a day at 480k requests, cold.
+
+### What changed
+
+`idx_executions_paths` (docs/DIFFERENCES.md, "Schema" #17) holds a request's
+path and `occurred_at`. A pattern can be a prefix, a substring or another
+case, so it cannot be sought directly; but an app has few distinct paths
+(production: 25-60 an hour), and `filter_query::path_seek` steps from each to
+the next in one seek, tests the pattern on those, and reads the matching
+paths' requests. It keeps to the request index when that is cheaper (the same
+rule as `seek`), when a day has more than 20,000 distinct paths, or when the
+pattern matches more than 500 of them. Days without the index are read as
+before, beside the days that have it.
+
+### Results (ms)
+
+`bench/perf/selective.py`, 3,064 distinct paths a day (production has far
+fewer, and each is a seek), on a worker whose disk is about as slow as production's:
+
+| case | before cold | MiB read | warm | after cold | MiB read | warm |
+|---|---:|---:|---:|---:|---:|---:|
+| `path:/mcp/oauth*`, path x status, 7d | stopped at 30 s | 1843 | - | 15171 | 416 | 8 |
+| `path:/mcp/oauth*`, path x status, 24h | 15954 | 1041 | 82 | 1393 | 103 | 3 |
+| user, path x user, 7d | 3629 | 288 | 12 | 3557 | 288 | 13 |
+
+### Cost
+
+One day of 480k requests, a 1,036 MiB core file:
+
+- Size: 27.7 MiB, 2.7%.
+- Build: 8.5 s with the file cold, 1.4 s warm, holding that day file's write
+  lock. Only closed days are built, 0.5 s apart.
+- Writes: 2.36 -> 2.60 CPU seconds to insert 150k requests through every
+  index (mean of 4 alternated runs, ranges overlap), about 1.6 µs a request.
+  SQLite's insert alone: parsing and a request's other records are not in it.
+
 ## Compact agent output (from main 4bcf959)
 
 Security reads were mostly repeats: on rebulk-system, `search_requests
