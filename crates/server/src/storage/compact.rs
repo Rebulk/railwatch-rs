@@ -111,9 +111,10 @@ fn copy(path: &Path) -> rusqlite::Result<Result<Copy, Outcome>> {
                 return Ok(Err(Outcome::Later("its added indexes are not built yet")));
             }
         }
-        let version = data_version(&watch)?;
         let src = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         src.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // After the checkpoint: starting the WAL over moves it too.
+        let version = data_version(&watch)?;
         (watch, version, src)
     };
     if super::budget::free_bytes(path.parent().unwrap_or(path)).is_some_and(|free| free < 2 * before + SPARE_BYTES) && !cfg!(test) {
