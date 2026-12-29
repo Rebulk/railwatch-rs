@@ -516,13 +516,14 @@ fn execution(rec: &Value) -> R<(&'static str, Attrs)> {
             "gc_time",
             "dropped_records",
             "dropped_bytes",
+            "details_omitted",
             // The browser session and tab (docs/sessions.md): read through
             // schema::ADDED_INDEXES' idx_executions_sessions.
             "session_id",
             "tab_id",
         ],
-        "command" => &["context", "gc_time", "interactive", "dropped_records", "dropped_bytes"],
-        "channel_action" => &["channel", "context", "gc_time", "dropped_records", "dropped_bytes"],
+        "command" => &["context", "gc_time", "interactive", "dropped_records", "dropped_bytes", "details_omitted"],
+        "channel_action" => &["channel", "context", "gc_time", "dropped_records", "dropped_bytes", "details_omitted"],
         _ => &[
             "job_id",
             "provider_job_id",
@@ -536,6 +537,7 @@ fn execution(rec: &Value) -> R<(&'static str, Attrs)> {
             "schedule",
             "dropped_records",
             "dropped_bytes",
+            "details_omitted",
         ],
     };
     let mut attrs = envelope(rec)?;
@@ -1003,19 +1005,23 @@ mod tests {
 
     // railwatch 1.2 puts dropped_records/dropped_bytes on a parent whose
     // tree outgrew the gem's per-execution buffer. They live in detail,
-    // where the execution page and MCP get_execution read them.
+    // where the execution page and MCP get_execution read them. So does
+    // details_omitted, on a parent that details sampling sent alone.
     #[test]
     fn a_truncated_parent_keeps_its_dropped_counts_in_detail() {
         for t in ["request", "job_attempt", "scheduled_task", "command", "channel_action"] {
-            let rec =
-                rjson::parse(format!(r#"{{"v":1,"t":"{t}","timestamp":1767225600.0,"duration":1,"dropped_records":21,"dropped_bytes":55977}}"#).as_bytes())
-                    .unwrap();
+            let rec = rjson::parse(
+                format!(r#"{{"v":1,"t":"{t}","timestamp":1767225600.0,"duration":1,"dropped_records":21,"dropped_bytes":55977,"details_omitted":18}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
             let mapped = row_for(&rec, &mut vec![]).unwrap().unwrap();
             let detail = mapped.row.iter().find(|(k, _)| *k == "detail").map(|(_, v)| v.clone());
             let Some(Bind::Text(detail)) = detail else { panic!("{t}: no detail") };
             let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
             assert_eq!(detail["dropped_records"], 21, "{t}");
             assert_eq!(detail["dropped_bytes"], 55977, "{t}");
+            assert_eq!(detail["details_omitted"], 18, "{t}");
         }
     }
 

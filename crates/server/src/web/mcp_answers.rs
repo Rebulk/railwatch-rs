@@ -161,7 +161,7 @@ impl Mcp<'_> {
             // newest ones say what a typical request does. Half of each, from
             // the route's newest 200 requests (as get_route reads them: a
             // duration sort over a hot route's whole window is a scan).
-            let recent = db::query(
+            let mut recent = db::query(
                 conn,
                 &format!(
                     "SELECT \"executions\".* FROM {BY_GROUP} WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
@@ -169,6 +169,11 @@ impl Mcp<'_> {
                 ),
                 params![group_hash, qt(from), qt(to)],
             )?;
+            // A request sent without its details would read as one that ran
+            // no queries: leave those out while there are others.
+            if recent.iter().any(|r| super::details_omitted(&r.json("detail")).is_none()) {
+                recent.retain(|r| super::details_omitted(&r.json("detail")).is_none());
+            }
             let slowest = super::max_by_n(&recent, ROUTE_SAMPLE / 2, |r| r.i("duration").unwrap_or(0));
             let mut sample: Vec<&Rec> = slowest.clone();
             for r in &recent {
