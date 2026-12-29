@@ -32,7 +32,7 @@ impl std::fmt::Debug for S3 {
 }
 
 pub(super) struct BackupDisk<'a> {
-    disk: Disk,
+    s3: &'a S3,
     runtime: Runtime,
     prefix: &'a str,
 }
@@ -44,11 +44,8 @@ impl S3 {
         if !self.prefix.is_empty() && self.prefix.strip_suffix('/').is_none_or(|p| p.split('/').any(|s| matches!(s, "" | "." | ".."))) {
             return Err("backup_s3_prefix must be a relative directory without empty, . or .. segments".into());
         }
-        let mut config = LaravelCloudDisk::new(&self.bucket, &self.endpoint, &self.access_key, &self.secret_key);
-        config.region.clone_from(&self.region);
-        let disk = StorageManager::new(&Default::default(), Path::new(".")).build(config).map_err(|e| format!("backup disk: {e:#}"))?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        Ok(BackupDisk { disk, runtime, prefix: &self.prefix })
+        Ok(BackupDisk { s3: self, runtime, prefix: &self.prefix })
     }
 
     /// The doctor command probes a bucket without running a backup.
@@ -58,6 +55,17 @@ impl S3 {
 }
 
 impl BackupDisk<'_> {
+    /// A disk with an HTTP client of its own, for one operation. A pass
+    /// copies a database between two of them, for longer than S3 keeps an
+    /// idle connection open (about 20 s), and nothing runs this runtime
+    /// meanwhile to see it close: the next request went out on the dead
+    /// connection and failed the pass.
+    fn disk(&self) -> Result<Disk, String> {
+        let mut config = LaravelCloudDisk::new(&self.s3.bucket, &self.s3.endpoint, &self.s3.access_key, &self.s3.secret_key);
+        config.region.clone_from(&self.s3.region);
+        StorageManager::new(&Default::default(), Path::new(".")).build(config).map_err(|e| format!("backup disk: {e:#}"))
+    }
+
     fn wait<T>(&self, future: impl Future<Output = laravel::Result<T>>) -> Result<T, String> {
         self.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(600), future)
@@ -85,7 +93,8 @@ impl BackupDisk<'_> {
                 Err(e) => Some(Err(e)),
             }
         }));
-        self.wait(self.disk.write_stream(&key, chunks)).map_err(|e| format!("PUT {key}: {e}"))?;
+        let disk = self.disk()?;
+        self.wait(disk.write_stream(&key, chunks)).map_err(|e| format!("PUT {key}: {e}"))?;
         Ok(written.load(Ordering::Relaxed))
     }
 
@@ -93,13 +102,15 @@ impl BackupDisk<'_> {
     /// bounded restore decoder, including objects from older releases.
     pub(super) fn get(&self, name: &str) -> Result<impl Read + '_, String> {
         let key = format!("{}{name}", self.prefix);
-        let file = self.wait(self.disk.read_stream(&key)).map_err(|e| format!("GET {key}: {e}"))?;
+        let disk = self.disk()?;
+        let file = self.wait(disk.read_stream(&key)).map_err(|e| format!("GET {key}: {e}"))?;
         Ok(Download { disk: self, stream: file.stream, chunk: Bytes::new() })
     }
 
     pub(super) fn list(&self, directory: &str) -> Result<Vec<String>, String> {
         let path = format!("{}{directory}", self.prefix);
-        let mut entries = self.disk.all_files(&path);
+        let disk = self.disk()?;
+        let mut entries = disk.all_files(&path);
         let mut keys = Vec::new();
         while let Some(key) = self.wait(entries.try_next()).map_err(|e| format!("LIST {path}: {e}"))? {
             if !key.starts_with(&path) {
@@ -160,6 +171,45 @@ mod tests {
             assert!(cfg.open().is_err());
         }
         assert!(!format!("{cfg:?}").contains("test-secret"));
+    }
+
+    /// An upload opens its own connection: the one an earlier operation of
+    /// the pass left idle may have been closed by S3 while a database was
+    /// being copied.
+    #[test]
+    fn an_upload_does_not_reuse_an_idle_connection() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = settings(format!("http://{}", listener.local_addr().unwrap()));
+        let connections = Arc::new(AtomicU64::new(0));
+        let accepted = connections.clone();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().map_while(Result::ok) {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                // Keep-alive: answers for as long as the client sends.
+                std::thread::spawn(move || {
+                    let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(n) = c.read(&mut buf)
+                        && n > 0
+                    {
+                        seen.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                        let Some((head, _)) = text.split_once("\r\n\r\n") else { continue };
+                        let body = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |v| v.trim().parse().unwrap());
+                        if seen.len() >= head.len() + 4 + body {
+                            seen.clear();
+                            let xml = "<ListBucketResult></ListBucketResult>";
+                            c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}", xml.len()).as_bytes()).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let disk = cfg.open().unwrap();
+        assert!(disk.list("tenants/").unwrap().is_empty());
+        let before = connections.load(Ordering::SeqCst);
+        disk.put("tenants/a.sqlite3.zst", &b"copy"[..]).unwrap();
+        assert!(connections.load(Ordering::SeqCst) > before, "the upload went out on the listing's connection");
     }
 
     /// Exercise the real disk against a path-style bucket. Listing one

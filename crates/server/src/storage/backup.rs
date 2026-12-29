@@ -290,54 +290,77 @@ pub fn run_pass(s3: &S3, data_dir: &Path, tenants_dir: &Path, now_micros: i64, l
         upload_if_changed(s3, &control, "control/latest.sqlite3.zst", &scratch, &mut pass, last, std::time::Duration::ZERO)?;
     }
     let mut existing: Option<std::collections::HashSet<String>> = None;
+    // One environment that cannot be backed up does not keep the others
+    // from it: the pass goes on, and fails at the end naming each.
+    let mut failed = Vec::new();
     for entry in std::fs::read_dir(tenants_dir).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() && layout::meta_path(&path).is_file() {
-            let known = match &existing {
-                Some(k) => k,
-                None => {
-                    let keys: std::collections::HashSet<String> = s3.list("tenants/")?.into_iter().collect();
-                    pass.bucket_slugs = bucket_slugs(&keys);
-                    existing.insert(keys)
-                }
-            };
-            let mut new_days = Vec::new();
-            for tier in [Tier::Core, Tier::Detail] {
-                for day in layout::days(&path, tier) {
-                    if !closed(&day, now_micros) {
-                        continue;
-                    }
-                    let file = layout::day_path(&path, tier, &day);
-                    // A core day whose exemplars were copied is a new object.
-                    let ex = tier == Tier::Core && has_exemplars(&file);
-                    let key = format!("tenants/{name}/{}/{day}{}.sqlite3.zst", tier.dir(), if ex { ".ex" } else { "" });
-                    if known.contains(&key) {
-                        pass.skipped += 1;
-                    } else {
-                        new_days.push((file, key));
-                    }
-                }
-            }
-            // Meta holds each day table's id high-water mark (sqlite_sequence):
-            // a day file is only uploaded after a meta snapshot taken after it
-            // closed, so a restore never pairs it with a meta whose marks are
-            // behind its ids. Hence no META_INTERVAL wait on those passes.
-            let interval = if new_days.is_empty() { meta_interval() } else { std::time::Duration::ZERO };
-            upload_if_changed(s3, &layout::meta_path(&path), &format!("tenants/{name}/meta.sqlite3.zst"), &scratch, &mut pass, last, interval)?;
-            for (file, key) in new_days {
-                upload_snapshot(s3, &file, &key, &scratch, &mut pass)?;
-                pass.snapshots -= 1;
-                pass.day_files += 1;
-            }
-        } else if let Some(slug) = name.strip_suffix(".sqlite3")
-            && path.is_file()
-        {
-            upload_if_changed(s3, &path, &format!("tenants/{slug}.sqlite3.zst"), &scratch, &mut pass, last, meta_interval())?;
+        if let Err(e) = backup_environment(s3, &entry.path(), &name, &scratch, now_micros, &mut pass, last, &mut existing) {
+            tracing::error!(environment = name.trim_end_matches(".sqlite3"), error = %e, "backup of an environment failed");
+            failed.push(e);
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
-    Ok(pass)
+    if failed.is_empty() { Ok(pass) } else { Err(format!("{} environment(s) not backed up: {}", failed.len(), failed.join("; "))) }
+}
+
+/// Backs up what changed of the environment at `path` (`name` in the tenants
+/// directory). `existing` is the bucket's listing, read by the first
+/// environment that needs it.
+#[allow(clippy::too_many_arguments)]
+fn backup_environment(
+    s3: &BackupDisk<'_>,
+    path: &Path,
+    name: &str,
+    scratch: &Path,
+    now_micros: i64,
+    pass: &mut Pass,
+    last: &mut Uploaded,
+    existing: &mut Option<std::collections::HashSet<String>>,
+) -> Result<(), String> {
+    if path.is_dir() && layout::meta_path(path).is_file() {
+        let known = match &*existing {
+            Some(k) => k,
+            None => {
+                let keys: std::collections::HashSet<String> = s3.list("tenants/")?.into_iter().collect();
+                pass.bucket_slugs = bucket_slugs(&keys);
+                existing.insert(keys)
+            }
+        };
+        let mut new_days = Vec::new();
+        for tier in [Tier::Core, Tier::Detail] {
+            for day in layout::days(path, tier) {
+                if !closed(&day, now_micros) {
+                    continue;
+                }
+                let file = layout::day_path(path, tier, &day);
+                // A core day whose exemplars were copied is a new object.
+                let ex = tier == Tier::Core && has_exemplars(&file);
+                let key = format!("tenants/{name}/{}/{day}{}.sqlite3.zst", tier.dir(), if ex { ".ex" } else { "" });
+                if known.contains(&key) {
+                    pass.skipped += 1;
+                } else {
+                    new_days.push((file, key));
+                }
+            }
+        }
+        // Meta holds each day table's id high-water mark (sqlite_sequence):
+        // a day file is only uploaded after a meta snapshot taken after it
+        // closed, so a restore never pairs it with a meta whose marks are
+        // behind its ids. Hence no META_INTERVAL wait on those passes.
+        let interval = if new_days.is_empty() { meta_interval() } else { std::time::Duration::ZERO };
+        upload_if_changed(s3, &layout::meta_path(path), &format!("tenants/{name}/meta.sqlite3.zst"), scratch, pass, last, interval)?;
+        for (file, key) in new_days {
+            upload_snapshot(s3, &file, &key, scratch, pass)?;
+            pass.snapshots -= 1;
+            pass.day_files += 1;
+        }
+    } else if let Some(slug) = name.strip_suffix(".sqlite3")
+        && path.is_file()
+    {
+        upload_if_changed(s3, path, &format!("tenants/{slug}.sqlite3.zst"), scratch, pass, last, meta_interval())?;
+    }
+    Ok(())
 }
 
 /// The slugs `tenants/<slug>/...` and `tenants/<slug>.sqlite3.zst` keys name.

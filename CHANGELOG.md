@@ -26,6 +26,9 @@ tag is a release candidate (marked pre-release, not "latest", so
   environment kept the disk busy without end and no later environment was
   backed up. Check with `railwatch doctor`. A single-file environment is now
   uploaded at most hourly, as meta files are.
+- Backups no longer fail with "connection closed before message completed"
+  after copying a large database, and one environment that cannot be backed
+  up no longer stops the ones after it.
 - One user's or tenant's requests over 7 or 30 days are found directly
   instead of by reading every request in the window, which on a busy app ran
   into the 30-second limit (`query_requests`, `search_requests`, the API and
