@@ -909,7 +909,7 @@ mod tests {
             })
             .collect();
         let guarded = GUARDED_GROUPS.load(std::sync::atomic::Ordering::Relaxed);
-        process(1, slug, &mut store, jobs, &followups);
+        process(1, slug, &mut store, jobs, &followups, &Default::default());
         assert!(GUARDED_GROUPS.load(std::sync::atomic::Ordering::Relaxed) > guarded, "the group took the guarded path");
         for (i, rx) in replies.into_iter().enumerate() {
             let r = rx.blocking_recv().unwrap();
@@ -965,7 +965,7 @@ mod tests {
                 Job::Write { batch: batch(i, false), gc_floor_micros: 0, reply }
             })
             .collect();
-        process(1, "e1", &mut store, jobs, &followups);
+        process(1, "e1", &mut store, jobs, &followups, &Default::default());
         for rx in replies {
             assert_eq!(rx.blocking_recv().unwrap().unwrap().accepted, 2);
         }
