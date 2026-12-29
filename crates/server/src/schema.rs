@@ -195,6 +195,12 @@ pub fn add_missing_columns(conn: &Connection) -> rusqlite::Result<usize> {
 /// user), so listing a window's sessions reads only the index
 /// (docs/PERF.md, "Session journeys").
 ///
+/// `idx_executions_paths`: requests by path, for `path:` and `probe:`
+/// (filter_query::path_seek). An app has few distinct paths, so stepping
+/// from one to the next finds those a pattern matches in a few page reads,
+/// and their requests are a seek; the request index has to be read for the
+/// whole window (docs/PERF.md, "One path over a long window").
+///
 /// New files get them in `create_tenant`. Existing ones get them from
 /// `tenants::add_missing_indexes_in_background` after the server starts:
 /// building one takes the file's write lock, and a file without it answers
@@ -215,11 +221,17 @@ pub const ADDED_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX \"idx_executions_sessions\" ON \"executions\" (json_extract(\"detail\", '$.session_id'), \"occurred_at\", \
          json_extract(\"detail\", '$.tab_id'), \"status\", \"user_ref\") WHERE kind = 'request' AND json_extract(\"detail\", '$.session_id') IS NOT NULL",
     ),
+    (
+        "idx_executions_paths",
+        "CREATE INDEX \"idx_executions_paths\" ON \"executions\" (json_extract(\"detail\", '$.path'), \"occurred_at\") WHERE kind = 'request'",
+    ),
     ("idx_visits_sessions", "CREATE INDEX \"idx_visits_sessions\" ON \"visits\" (\"session_id\", \"occurred_at\") WHERE session_id IS NOT NULL"),
 ];
 
 /// The request index's name (ADDED_INDEXES).
 pub const REQUEST_INDEX: &str = "idx_executions_requests";
+/// The path index's name (ADDED_INDEXES).
+pub const PATH_INDEX: &str = "idx_executions_paths";
 /// The session indexes' names (ADDED_INDEXES).
 pub const SESSION_INDEX: &str = "idx_executions_sessions";
 pub const VISIT_SESSION_INDEX: &str = "idx_visits_sessions";

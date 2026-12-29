@@ -25,6 +25,10 @@ tag is a release candidate (marked pre-release, not "latest", so
   instead of by reading every request in the window, which on a busy app ran
   into the 30-second limit (`query_requests`, `search_requests`, the API and
   the dashboard's requests page).
+- One path's requests (`path:`, `probe:true`) over 7 or 30 days are found
+  through a new index. New day files have it; existing ones get it in the
+  background once they are two days old, so a window that includes the day of
+  the upgrade is fully fast two days later.
 - A read stopped at the 30-second limit says so and how to narrow it. It was
   "Internal error" from MCP tools and a 500 elsewhere.
 - Detector scans no longer hold the server's shared database connection while
