@@ -1616,17 +1616,11 @@ fn serve() -> ExitCode {
                 std::process::exit(1);
             }
         };
-        // Finished days, rewritten in order (storage::compact). Whoever has
-        // the replaced file open lets go of it: its space stays in use.
-        {
-            let (work, release) = (jobs.background.work.clone(), release.clone());
-            let on_replaced = move || {
-                release();
-                let (done, _) = std::sync::mpsc::channel();
-                let _ = work.send(railwatch_server::jobs::TenantWork::Release(done));
-            };
-            railwatch_server::storage::compact::spawn(cfg.tenants_dir(), Box::new(on_replaced));
-        }
+        // Finished days, rewritten in order (storage::compact). Idle handles
+        // to the replaced file close; the rollup worker, whose channel must
+        // not be held here (shutdown waits for it), attaches the new one at
+        // its next batch. Never joined: cut short, it leaves the day as it was.
+        railwatch_server::storage::compact::spawn(cfg.tenants_dir(), Box::new(release.clone()));
         // Disk budget (storage::budget): one pass now, before the first
         // request, then every 10 s, or at once when ingest crosses
         // max_data_bytes, until shutdown.
