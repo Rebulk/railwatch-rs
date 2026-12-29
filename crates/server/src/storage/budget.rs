@@ -603,14 +603,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn measuring_a_database_keeps_its_locks() {
-        use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!("rw-budget-locks-{}", crate::control::base58(8)));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("t.sqlite3");
         let c = crate::tenants::open_tenant(&path).unwrap();
         c.execute_batch("CREATE TABLE pad (x); INSERT INTO pad VALUES (randomblob(300000));").unwrap();
-        let shm = std::fs::metadata(root.join("t.sqlite3-shm")).unwrap().ino();
-        let locks = || std::fs::read_to_string("/proc/locks").unwrap().lines().filter(|l| l.contains(&format!(":{shm} "))).count();
+        // As the kernel lists them for our own descriptor of the file:
+        // /proc/locks skips and repeats entries while others come and go.
+        let locks = || {
+            let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let shm = fds.filter(|f| std::fs::read_link(f.path()).is_ok_and(|t| t == root.join("t.sqlite3-shm")));
+            shm.map(|f| std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.file_name().to_string_lossy())).unwrap().matches("lock:").count())
+                .sum::<usize>()
+        };
         let before = locks();
         assert!(before > 0, "an open WAL database is locked");
         let pages: u64 = c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap() as u64;

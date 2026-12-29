@@ -40,8 +40,8 @@ tag is a release candidate (marked pre-release, not "latest", so
   the dashboard's requests page).
 - Finished days are rewritten once in the background, with every table and
   index in one piece, so reads over 7 or 30 days take a fraction of the disk
-  reads. The rows are the same. It needs free disk for a second copy of the
-  largest day; `RAILWATCH_COMPACT_DAYS=off` turns it off.
+  reads. The rows are the same. A day is left alone unless twice its size
+  plus 2 GB is free on the disk; `RAILWATCH_COMPACT_DAYS=off` turns it off.
 - One route's or job's requests (`get_route`, `explain_route`, `compare`, the
   API, the route and job pages) are found directly, not by walking every
   request of the window. `list_tenants` reads each tenant's p95 from an index.

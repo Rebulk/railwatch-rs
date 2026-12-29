@@ -179,8 +179,8 @@ ingest transaction takes. If anything was written to the day since the copy
 began, the copy is dropped and the day tried again an hour later. Connections
 that have the old file open keep reading it until they close.
 
-It works at half the disk's time, newest day first, and leaves 2 GB free
-beside a copy. A file under 16 MB is left alone, and so are detail files,
+It works at half the disk's time, newest day first, and leaves a day alone
+unless twice its size plus 2 GB is free. A file under 16 MB is left alone, and so are detail files,
 which live a few days. The environment variable `RAILWATCH_COMPACT_DAYS=off`
 turns it off. Measurements: docs/PERF.md, "Finished days, rewritten".
 

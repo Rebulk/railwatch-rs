@@ -177,7 +177,15 @@ fn same(a: &Connection, b: &Connection) -> rusqlite::Result<Result<(), String>> 
         if sql.as_deref().is_some_and(|s| s.starts_with("CREATE VIRTUAL")) {
             continue;
         }
-        let count = |c: &Connection| c.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| r.get::<_, i64>(0));
+        // One instruction to SQLite, which `pace` cannot stop in: rests after.
+        let count = |c: &Connection| {
+            let started = Instant::now();
+            let n = c.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| r.get::<_, i64>(0));
+            if !cfg!(test) {
+                std::thread::sleep(started.elapsed());
+            }
+            n
+        };
         let (x, y) = (count(a)?, count(b)?);
         if x != y {
             return Ok(Err(format!("{table} has {y} rows for {x}")));
@@ -379,14 +387,14 @@ mod tests {
         assert_eq!(hits, 2_000, "full-text search still finds them");
         assert_eq!(c.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
         // An index's leaves follow one another in the file.
-        let jumps: i64 = c
+        let (leaves, jumps): (i64, i64) = c
             .query_row(
-                "SELECT COUNT(*) FROM (SELECT pageno - LAG(pageno) OVER (ORDER BY path) AS d FROM dbstat WHERE name = 'idx_executions_people' AND pagetype = 'leaf') WHERE d != 1",
+                "SELECT COUNT(*), SUM(d != 1) FROM (SELECT pageno - LAG(pageno) OVER (ORDER BY path) AS d FROM dbstat WHERE name = 'idx_executions_people' AND pagetype = 'leaf')",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0);
-        assert!(jumps <= 2, "{jumps} jumps");
+            .unwrap();
+        assert!(leaves >= 10 && jumps <= 2, "{jumps} jumps among {leaves} leaves");
         assert_eq!(compact(&dir, DAY).unwrap(), Outcome::Skipped, "once");
         assert_eq!(layout::days(&dir, Tier::Core), [DAY]);
         let left: Vec<_> =

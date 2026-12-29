@@ -592,7 +592,9 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(ids, vec![1, 2]);
-        assert!(!refresh(&conn, &dir, &mut attached).unwrap());
+        // Other tests running meanwhile may change a schema of their own.
+        let generation = attached.1;
+        assert!(!refresh(&conn, &dir, &mut attached).unwrap() || attached.1 != generation);
         open_or_create(&day_path(&dir, Tier::Core, "2026-10-15")).unwrap();
         assert!(refresh(&conn, &dir, &mut attached).unwrap());
         assert_eq!(attached.0.len(), 6);
