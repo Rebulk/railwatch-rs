@@ -30,6 +30,9 @@ pub const EVENTS: &[&str] = &[
     // Rust-only (docs/security-watcher.md): the security watcher.
     "security_incident",
     "security_digest",
+    // Rust-only (jobs::backup_watch): the server's own backups.
+    "backups_stopped",
+    "backups_recovered",
 ];
 pub const BURST_EVENTS: &[&str] = &["new_issue", "regressed_issue"];
 pub const BURST_WINDOW_SECS: i64 = 60;

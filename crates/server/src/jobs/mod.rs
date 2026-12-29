@@ -18,12 +18,14 @@
 //! | quota_check 15 min          | quota_check                                |
 //! | weekly_digest every monday at 8am | weekly_digest::run_once, 08:00 UTC Mondays |
 //! | (new) watchdog              | every 10 s; dead-man ping every 30 s       |
+//! | (new) backup watch          | every 1 min: backups_stopped / _recovered  |
 //! | (new) uptime probes         | due monitors every 1 s; rollups hourly     |
 //!
 //! Not ported (no counterpart needed): optimize/backup/restore-verification
 //! (operational, Litestream-era), operations_status, Linear,
 //! Solid Cable/Queue trims.
 
+pub mod backup_watch;
 pub mod detectors;
 pub mod drain;
 pub mod prune;
