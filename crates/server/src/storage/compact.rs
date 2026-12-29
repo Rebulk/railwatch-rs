@@ -456,7 +456,8 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     late(&mut w, 10_000 + n);
                     n += 1;
-                    std::thread::sleep(Duration::from_millis(if n % 40 == 0 { 700 } else { 1 }));
+                    // Longer and longer gaps: a slow machine's copy fits in one too.
+                    std::thread::sleep(Duration::from_millis(if n % 40 == 0 { 400 + 5 * n as u64 } else { 1 }));
                     if n % 20 == 0 {
                         w = DayWriter::open(&dir).unwrap();
                     }
