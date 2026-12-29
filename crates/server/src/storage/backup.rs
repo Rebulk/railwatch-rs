@@ -76,6 +76,18 @@ const FORGET_STEPS: u32 = 32;
 /// It rests after each step for as long as the step took, so ingest and
 /// dashboard reads keep at least half of the disk.
 pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
+    copy(src, dst, STEP_PAGES, |steps, took| {
+        if steps.is_multiple_of(FORGET_STEPS) {
+            forget_pages(dst);
+        }
+        std::thread::sleep(took);
+    })
+}
+
+/// `snapshot`, `after_step` called between steps with how many there have
+/// been and how long the last one took.
+fn copy(src: &Path, dst: &Path, step_pages: i32, mut after_step: impl FnMut(u32, std::time::Duration)) -> rusqlite::Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
     let from = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     from.busy_timeout(std::time::Duration::from_secs(10))?;
     let _ = std::fs::remove_file(dst);
@@ -86,12 +98,11 @@ pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
     from.execute_batch("BEGIN")?;
     from.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
     {
-        use rusqlite::backup::{Backup, StepResult};
         let b = Backup::new(&from, &mut to)?;
         let mut steps = 0u32;
         loop {
             let started = std::time::Instant::now();
-            match b.step(STEP_PAGES)? {
+            match b.step(step_pages)? {
                 StepResult::Done => break,
                 StepResult::More => {}
                 // Busy or Locked: another process holds a rollback-journal
@@ -99,10 +110,7 @@ pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
                 _ => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
             steps += 1;
-            if steps.is_multiple_of(FORGET_STEPS) {
-                forget_pages(dst);
-            }
-            std::thread::sleep(started.elapsed());
+            after_step(steps, started.elapsed());
         }
     }
     from.execute_batch("COMMIT")?;
@@ -489,45 +497,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A snapshot of a database that is written to all the while finishes,
-    /// and is the database as it was at one moment. Each commit between two
-    /// steps used to start the copy again, so it never did.
+    /// A snapshot of a database that another connection commits to between
+    /// every two steps takes no more steps than its pages need, and is the
+    /// database as it was when the copy began. Each such commit used to
+    /// start the copy again, so a busy tenant's never finished.
     #[test]
-    fn a_snapshot_finishes_while_the_database_is_written() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn a_snapshot_does_not_start_again_when_the_database_is_written() {
         let dir = std::env::temp_dir().join(format!("rw-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (src, dst) = (dir.join("t.sqlite3"), dir.join("copy.sqlite3"));
         let w = Connection::open(&src).unwrap();
-        // 32 MB: several steps.
         w.execute_batch(
-            "PRAGMA journal_mode = WAL; CREATE TABLE a (n INTEGER); CREATE TABLE b (n INTEGER); INSERT INTO a VALUES (0); INSERT INTO b VALUES (0);
-             CREATE TABLE pad (x BLOB); WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 32) INSERT INTO pad SELECT randomblob(1000000) FROM i;",
+            "PRAGMA journal_mode = WAL; CREATE TABLE a (n INTEGER); INSERT INTO a VALUES (0); CREATE TABLE pad (x BLOB);
+             WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 200) INSERT INTO pad SELECT randomblob(4000) FROM i;",
         )
         .unwrap();
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let stop = done.clone();
-        let writer = std::thread::spawn(move || {
-            let mut commits = 0i64;
-            while !stop.load(Ordering::Relaxed) {
-                w.execute_batch("BEGIN; UPDATE a SET n = n + 1; UPDATE b SET n = n + 1; COMMIT;").unwrap();
-                commits += 1;
-            }
-            commits
-        });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (from, to) = (src.clone(), dst.clone());
-        std::thread::spawn(move || tx.send(snapshot(&from, &to)));
-        let result = rx.recv_timeout(std::time::Duration::from_secs(30));
-        done.store(true, Ordering::Relaxed);
-        let commits = writer.join().unwrap();
-        result.expect("the snapshot finished").unwrap();
+        let pages: u32 = w.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        assert!(pages > 200);
+        let mut commits = 0;
+        copy(&src, &dst, 10, |steps, _| {
+            assert!(steps <= pages / 10 + 1, "the copy started again: {steps} steps of 10 for {pages} pages");
+            w.execute("UPDATE a SET n = n + 1", []).unwrap();
+            commits += 1;
+        })
+        .unwrap();
         assert!(commits > 10, "written throughout: {commits}");
         let c = Connection::open(&dst).unwrap();
-        let (a, b, pad): (i64, i64, i64) =
-            c.query_row("SELECT (SELECT n FROM a), (SELECT n FROM b), (SELECT COUNT(*) FROM pad)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-        assert_eq!((a, pad), (b, 32), "one moment's rows");
+        let (n, pad): (i64, i64) = c.query_row("SELECT (SELECT n FROM a), (SELECT COUNT(*) FROM pad)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, pad), (0, 200), "as it was when the copy began");
         assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(w.query_row("SELECT n FROM a", [], |r| r.get::<_, i64>(0)).unwrap(), commits, "every write went in");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
