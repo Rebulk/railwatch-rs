@@ -118,6 +118,7 @@ pub fn requests_route(conn: &Connection, ctx: &PageContext, control: &dyn Contro
     let mut c = Cond::new();
     c.eq("executions", "kind", s("request"));
     c.eq("executions", "group_hash", s(&group_hash));
+    c.from.get_or_insert_with(|| filter_query::BY_GROUP.into());
     c.and("\"executions\".\"occurred_at\" BETWEEN ? AND ?", vec![s(&qt(from)), s(&qt(to))]);
     let rows = select(conn, "executions", "\"executions\".*", &c, &recent("executions"), Some(200))?;
     let route = match rows.first().and_then(|r| r.s("name")) {
@@ -217,11 +218,15 @@ pub fn jobs_klass(conn: &Connection, ctx: &PageContext, control: &dyn ControlDat
     let (from, to) = ctx.range();
     let mut cond = filter_query::apply(conn, Resource::Jobs, ctx.param("q"), from, to, &[])?;
     cond.eq("executions", "group_hash", s(&group_hash));
+    cond.from.get_or_insert_with(|| filter_query::BY_GROUP.into());
     let rows = select(conn, "executions", "\"executions\".*", &cond, &recent("executions"), Some(200))?;
     let name = db::query_one(
         conn,
-        "SELECT \"executions\".\"name\" FROM \"executions\" WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"group_hash\" = ?2 \
-         AND \"executions\".\"occurred_at\" BETWEEN ?3 AND ?4 LIMIT 1",
+        &format!(
+            "SELECT \"executions\".\"name\" FROM {} WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"group_hash\" = ?2 \
+             AND \"executions\".\"occurred_at\" BETWEEN ?3 AND ?4 LIMIT 1",
+            filter_query::BY_GROUP
+        ),
         rusqlite::params!["job_attempt", group_hash, qt(from), qt(to)],
     )?
     .map_or(Value::Null, |r| js(r.s("name")));

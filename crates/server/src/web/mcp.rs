@@ -56,7 +56,7 @@ mod uptime;
 use crate::control::Control;
 use crate::dashboard::cursor_page::{self, CursorKey, Order};
 use crate::dashboard::db::{self, Rec, jf, qt};
-use crate::dashboard::filter_query::{self, Resource};
+use crate::dashboard::filter_query::{self, BY_GROUP, Resource};
 use crate::dashboard::pool::{self, ReadPools};
 use crate::dashboard::window::Window;
 use crate::dashboard::{models, rb, request_scan, rollup};
@@ -1667,8 +1667,10 @@ impl Mcp<'_> {
             )?;
             let requests = db::query(
                 conn,
-                "SELECT \"executions\".* FROM \"executions\" WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
-                 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 200",
+                &format!(
+                    "SELECT \"executions\".* FROM {BY_GROUP} WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
+                 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 200"
+                ),
                 params![group_hash, qt(from), qt(to)],
             )?;
             if requests.is_empty() && rollups.is_empty() {

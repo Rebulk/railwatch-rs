@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::{Args, EnvRow, Mcp, R, segment, time_s};
 use crate::dashboard::control::{ControlData, Deploy, recent_deploys};
 use crate::dashboard::db::{self, Rec, jf, qt};
+use crate::dashboard::filter_query;
 use crate::dashboard::rb;
 
 const DAY: i64 = 24 * 3_600_000_000;
@@ -596,7 +597,7 @@ fn str_of(v: &Value) -> String {
 /// 1 when the side has an execution of `kind` (and `group`), else 0: a
 /// LIMIT 1 probe on the kind/occurred_at index, for around_busy_deploy.
 fn measure_count(conn: &Connection, kind: &str, group: Option<&str>, side: &Side) -> rusqlite::Result<usize> {
-    let mut sql = String::from("SELECT 1 FROM \"executions\" WHERE \"executions\".\"kind\" = ?");
+    let mut sql = format!("SELECT 1 FROM {} WHERE \"executions\".\"kind\" = ?", if group.is_some() { filter_query::BY_GROUP } else { "\"executions\"" });
     let mut binds: Vec<rusqlite::types::Value> = vec![kind.to_string().into()];
     if let Some(g) = group {
         sql.push_str(" AND \"executions\".\"group_hash\" = ?");
@@ -624,8 +625,10 @@ fn measure(conn: &Connection, kind: &str, group: Option<&str>, side: &Side) -> r
     let mut sql = String::from(
         "SELECT \"executions\".\"execution_id\", \"executions\".\"name\", \"executions\".\"group_hash\", \"executions\".\"duration\", \"executions\".\"status\", \"executions\".\"outcome\", \
          CASE WHEN \"executions\".\"counters\" IS NULL THEN NULL ELSE COALESCE(json_extract(\"executions\".\"counters\", '$.queries'), 0) END AS queries, \
-         json_extract(\"executions\".\"detail\", '$.db_runtime') AS db FROM \"executions\" WHERE \"executions\".\"kind\" = ?",
+         json_extract(\"executions\".\"detail\", '$.db_runtime') AS db FROM ",
     );
+    sql.push_str(if group.is_some() { filter_query::BY_GROUP } else { "\"executions\"" });
+    sql.push_str(" WHERE \"executions\".\"kind\" = ?");
     let mut binds: Vec<rusqlite::types::Value> = vec![kind.to_string().into()];
     if let Some(g) = group {
         sql.push_str(" AND \"executions\".\"group_hash\" = ?");

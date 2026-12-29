@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::{Args, IssueRow, Mcp, R, db_time_s, ms, not_found, segment, time_s};
 use crate::dashboard::control::{ControlData, Deploy, recent_deploys};
 use crate::dashboard::db::{self, Rec, jf, qt};
+use crate::dashboard::filter_query::BY_GROUP;
 use crate::dashboard::{rb, rollup};
 use crate::web::mcp_summary::{self, TimeSplit};
 
@@ -162,8 +163,10 @@ impl Mcp<'_> {
             // duration sort over a hot route's whole window is a scan).
             let recent = db::query(
                 conn,
-                "SELECT \"executions\".* FROM \"executions\" WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
-                 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 200",
+                &format!(
+                    "SELECT \"executions\".* FROM {BY_GROUP} WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
+                 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 200"
+                ),
                 params![group_hash, qt(from), qt(to)],
             )?;
             let slowest = super::max_by_n(&recent, ROUTE_SAMPLE / 2, |r| r.i("duration").unwrap_or(0));
