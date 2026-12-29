@@ -7,6 +7,9 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- `RAILWATCH_MAX_DATA_BYTES` counts a batch before its sender is answered. A
+  sender that sent again at once could have one more batch written over the
+  limit.
 - Requests recorded without their details (`railwatch_sample_details` in the
   gem) say so on their page and in `get_execution`, and `explain_route`
   works from the ones that kept theirs.

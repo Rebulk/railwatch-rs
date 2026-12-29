@@ -662,7 +662,8 @@ fn run_writer(env_id: i64, slug: &str, dir: &Path, rx: Receiver<Job>, idle: Dura
             }
         }
         let stops: Vec<_> = jobs.iter().filter_map(|j| if let Job::Stop { reply } = j { Some(reply.clone()) } else { None }).collect();
-        process(env_id, slug, &mut store, jobs, followups);
+        process(env_id, slug, &mut store, jobs, followups, disk);
+        // What a rolled back transaction wrote.
         disk.wrote(store.take_written());
         if !stops.is_empty() {
             // Closed before answering: the caller removes the files next.
@@ -711,7 +712,7 @@ type WriteJob = (Box<Prepared>, i64, oneshot::Sender<Result<Written, WriteError>
 
 type Pending = (oneshot::Sender<Result<Written, WriteError>>, Result<Written, WriteError>, Option<Followup>);
 
-fn process(env_id: i64, slug: &str, store: &mut Store, jobs: Vec<Job>, followups: &FollowupSender) {
+fn process(env_id: i64, slug: &str, store: &mut Store, jobs: Vec<Job>, followups: &FollowupSender, disk: &crate::storage::budget::State) {
     // Lookups first: they read committed state, which is all there is
     // between transactions.
     let mut writes = Vec::new();
@@ -781,6 +782,9 @@ fn process(env_id: i64, slug: &str, store: &mut Store, jobs: Vec<Job>, followups
     let n = pending.len();
     match store.commit() {
         Ok(()) => {
+            // Before any answer: a sender that has its answer sends again, and
+            // that batch must be admitted against a total that has this one.
+            disk.wrote(store.take_written());
             for (reply, result, followup) in pending {
                 if let Some(f) = followup {
                     followups.send(f);
@@ -905,7 +909,7 @@ mod tests {
             })
             .collect();
         let guarded = GUARDED_GROUPS.load(std::sync::atomic::Ordering::Relaxed);
-        process(1, slug, &mut store, jobs, &followups);
+        process(1, slug, &mut store, jobs, &followups, &Default::default());
         assert!(GUARDED_GROUPS.load(std::sync::atomic::Ordering::Relaxed) > guarded, "the group took the guarded path");
         for (i, rx) in replies.into_iter().enumerate() {
             let r = rx.blocking_recv().unwrap();
@@ -961,7 +965,7 @@ mod tests {
                 Job::Write { batch: batch(i, false), gc_floor_micros: 0, reply }
             })
             .collect();
-        process(1, "e1", &mut store, jobs, &followups);
+        process(1, "e1", &mut store, jobs, &followups, &Default::default());
         for rx in replies {
             assert_eq!(rx.blocking_recv().unwrap().unwrap().accepted, 2);
         }
