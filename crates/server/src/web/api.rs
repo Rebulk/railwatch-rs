@@ -35,7 +35,7 @@ use crate::dashboard::cursor_page::{self, Order};
 use crate::dashboard::db::{self, jf, js, jt, qt};
 use crate::dashboard::filter_query::{self, Resource};
 use crate::dashboard::window::{self, Window};
-use crate::dashboard::{aggregations, models, pages, rb};
+use crate::dashboard::{aggregations, models, pages, pool, rb};
 use crate::grouping::issue as issue_model;
 use crate::rate_limit::FixedWindow;
 
@@ -390,6 +390,13 @@ enum Halt {
 
 impl From<rusqlite::Error> for Halt {
     fn from(e: rusqlite::Error) -> Halt {
+        if pool::timed_out(&e) {
+            tracing::warn!("api request stopped at the query time limit");
+            return Halt::Json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "query_timeout", "detail": format!("{} Ask for a shorter window.", pool::TIMED_OUT)}),
+            );
+        }
         tracing::error!(error = %e, "api request failed");
         Halt::Page(StatusCode::INTERNAL_SERVER_ERROR)
     }

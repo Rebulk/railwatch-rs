@@ -1016,6 +1016,115 @@ mod per_day_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One user (or tenant) with few requests over a long window is read by
+    /// a seek on their own index in every day file, not by a scan of the
+    /// window's requests, and the answer is the scan's: on a single file, a
+    /// per-day tenant, and beside other filters. One who made much of the
+    /// traffic keeps the scan.
+    #[test]
+    fn a_rare_user_over_a_long_window_is_a_seek_with_the_same_answer() {
+        let dir = std::env::temp_dir().join(format!("rw-seek-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.sqlite3");
+        let t = crate::tenants::open_tenant(&file).unwrap();
+        t.execute_batch("BEGIN").unwrap();
+        let mut id = 0;
+        for day in 1..=20 {
+            for i in 0..200i64 {
+                id += 1;
+                let (user, tenant) = match i {
+                    7 => (Some("rare"), "small"),
+                    8 => (Some("rare:2"), "small"),
+                    _ if i % 4 == 0 => (None, "big"),
+                    _ => (Some("busy"), "big"),
+                };
+                let path = ["/orders", "/mcp/oauth/token"][(day % 2) as usize];
+                let detail = serde_json::json!({"ip": "10.0.0.1", "path": path, "user_agent": "ua"});
+                t.execute(
+                    "INSERT INTO executions (id, execution_id, kind, name, method, group_hash, status, occurred_at, duration, user_ref, app_tenant, detail) \
+                     VALUES (?1, ?2, ?3, 'GET /x', 'GET', 'g', ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        id,
+                        format!("e{id}"),
+                        // A user's jobs are not their requests.
+                        if i == 8 && day == 3 { "job_attempt" } else { "request" },
+                        [200, 404][(id % 2) as usize],
+                        format!("2026-10-{day:02} {:02}:{:02}:00.{id:06}", i % 24, i % 60),
+                        1000 + id,
+                        user,
+                        tenant,
+                        detail.to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        t.execute_batch("COMMIT").unwrap();
+        drop(t);
+        crate::storage::export::split(&file, &dir.join("t")).unwrap();
+        let single = crate::dashboard::pool::open_reader(&file).unwrap();
+        let (days, _) = crate::storage::reader::open(&dir.join("t")).unwrap();
+        let to = crate::time::parse_db_time("2026-10-20 23:59:59").unwrap();
+        let from = to - 30 * 86_400_000_000;
+        for (q, index, rows) in [
+            ("user:rare", Some("idx_executions_people"), 20),
+            ("user:nobody", Some("idx_executions_people"), 0),
+            ("user:rare|rare:2|nobody", Some("idx_executions_people"), 39),
+            ("user:rare before:2026-10-11T00:00:00Z", Some("idx_executions_people"), 10),
+            ("user:rare path:/mcp/oauth*", Some("idx_executions_people"), 10),
+            ("user:rare tenant:big", Some("idx_executions_people"), 0),
+            ("user:busy tenant:small", Some("idx_executions_kind_tenant_cursor"), 0),
+            ("tenant:small", Some("idx_executions_kind_tenant_cursor"), 39),
+            ("user:busy", None, 2980),
+            ("tenant:big", None, 3960),
+        ] {
+            let p = parse(Some(q));
+            let run = |c: &Connection, scan_all: bool| {
+                let mut cond = requests(c, &p, from, to).unwrap();
+                match index {
+                    Some(i) => assert!(cond.from.as_deref().is_some_and(|f| f.ends_with(i)), "{q}: {:?}", cond.from),
+                    None => assert!(cond.from.is_none(), "{q}: {:?}", cond.from),
+                }
+                if scan_all {
+                    cond.from = None;
+                }
+                let query = Query {
+                    group_by: vec![Key::Day, Key::Path],
+                    metrics: METRICS.to_vec(),
+                    sort: "count",
+                    asc: false,
+                    limit: 50,
+                    min_count: 1,
+                    tail: false,
+                    budget: None,
+                };
+                let (s, v) = super::query(c, &cond, &p, &query, MAX_SCAN).unwrap();
+                let mut ids = vec![];
+                scan(c, &cond, MAX_SCAN, |r| ids.push(r.execution_id.to_string())).unwrap();
+                (s.rows, v.to_string(), ids)
+            };
+            let want = run(&single, true);
+            assert_eq!(want.0, rows, "{q}");
+            for (name, c) in [("single file", &single), ("per day", &days)] {
+                assert_eq!(run(c, false), want, "{q} {name}");
+            }
+        }
+        // Every day file's branch seeks on the user, none reads the window.
+        let cond = requests(&days, &parse(Some("user:rare")), from, to).unwrap();
+        let sql = crate::storage::reader::rewrite_index_hints(&scan_sql(&days, &cond, MAX_SCAN).unwrap()).into_owned();
+        let plan: Vec<String> = days
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(cond.binds.iter()), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let reads: Vec<&String> = plan.iter().filter(|l| l.starts_with("SEARCH") || l.starts_with("SCAN")).collect();
+        assert_eq!(reads.len(), 20, "{plan:#?}");
+        assert!(reads.iter().all(|l| l.contains("idx_executions_people (user_ref=? AND kind=? AND occurred_at>? AND occurred_at<?)")), "{plan:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Requests with every field the request index holds, in all their
     /// shapes (missing, null, false, empty, named, unnamed, nested).
     fn varied_requests(t: &Connection, days: &[&str]) {

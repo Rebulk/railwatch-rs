@@ -247,7 +247,7 @@ pub const SAVED_VIEW_PAGES: [&str; 16] = [
 /// errors to the HTTP status codes the Inertia client expects.
 async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, segments: &[(String, String)]) -> Result<Value, Response> {
     use super::dashboard_bridge::{DbControl, page_fn};
-    use crate::dashboard::PageError;
+    use crate::dashboard::{PageError, pool};
     // alerts/index is control rows only (web/alerts.rs).
     if component == "alerts/index" {
         let (account, env, q) = (cx.account_id(), scoped.id, params.s("q"));
@@ -292,6 +292,10 @@ async fn props_for(cx: &Ctx, component: &str, scoped: &Scoped, params: &Params, 
         Ok(v) => Ok(v),
         Err(PageError::NotFound) => Err((StatusCode::NOT_FOUND, "Not Found").into_response()),
         Err(PageError::Unprocessable(m)) => Err((StatusCode::UNPROCESSABLE_ENTITY, m).into_response()),
+        Err(PageError::Sql(e)) if pool::timed_out(&e) => {
+            tracing::warn!(component, "page stopped at the query time limit");
+            Err((StatusCode::SERVICE_UNAVAILABLE, format!("{} Choose a shorter window.", pool::TIMED_OUT)).into_response())
+        }
         Err(PageError::Sql(e)) => {
             tracing::error!(component, error = %e, "page query failed");
             Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response())

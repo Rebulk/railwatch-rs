@@ -434,6 +434,8 @@ fn aggregate_over(
 /// queries by duration to find a window, which pays in one big file but, in
 /// every day file, costs more than each file's own occurred_at plan (queries@1h
 /// 1.9 -> 9.9 ms with it). `idx_queries_explained` is the API's explained groups.
+/// `idx_executions_people`, `idx_executions_kind_tenant_cursor` and
+/// `index_executions_on_kind_and_occurred_at` are filter_query::seek's.
 /// `idx_executions_requests` is the security reads' (schema::ADDED_INDEXES),
 /// `idx_executions_sessions` and `idx_visits_sessions` a session journey's.
 const HINTED: &[(&str, Option<&str>)] = &[
@@ -442,6 +444,9 @@ const HINTED: &[(&str, Option<&str>)] = &[
     ("executions", Some("idx_executions_tenant_summary")),
     ("executions", None),
     ("queries", Some("idx_queries_explained")),
+    ("executions", Some("idx_executions_people")),
+    ("executions", Some("idx_executions_kind_tenant_cursor")),
+    ("executions", Some("index_executions_on_kind_and_occurred_at")),
     ("executions", Some(crate::schema::REQUEST_INDEX)),
     ("executions", Some(crate::schema::SESSION_INDEX)),
     ("visits", Some(crate::schema::VISIT_SESSION_INDEX)),

@@ -63,6 +63,15 @@ fn install_deadline(conn: &mut Connection) -> rusqlite::Result<Arc<std::sync::at
 
 use rusqlite::{Connection, OpenFlags};
 
+/// Whether `e` is a statement stopped at QUERY_LIMIT, which a caller is told
+/// (`TIMED_OUT`) rather than shown an internal error.
+pub fn timed_out(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+}
+
+/// What a caller is told when its read was stopped at QUERY_LIMIT.
+pub const TIMED_OUT: &str = "The query took longer than the 30-second limit and was stopped, so there is no answer, not even a partial one.";
+
 pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA mmap_size = 17179869184; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;")?;
