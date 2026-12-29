@@ -79,7 +79,7 @@ pub fn open(dir: &Path) -> rusqlite::Result<(Connection, Attached)> {
 
 /// The files a reader of `dir` should have attached right now.
 pub fn wanted(dir: &Path) -> Vec<PathBuf> {
-    layout::all_files(dir)
+    layout::readable_files(dir)
 }
 
 /// Re-attaches if the directory's files changed since `attached`, or a
@@ -112,7 +112,7 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
     let generation = schema_generation();
     // Until the views are built, which reads every file's schema.
     let _opening = layout::opening();
-    let order = layout::all_files(dir);
+    let order = wanted(dir);
     let meta = layout::meta_path(dir);
     let uri = |p: &Path| format!("file:{}?mode=ro", p.display().to_string().replace('?', "%3f").replace('#', "%23"));
     conn.execute("ATTACH DATABASE ?1 AS m", [uri(&meta)])?;
@@ -127,12 +127,11 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
         Err(e) => Err(e),
     };
     for tier in READ_ORDER {
-        for (i, d) in layout::days(dir, tier).iter().enumerate() {
-            let p = layout::day_path(dir, tier, d);
+        for (i, p) in order.iter().filter(|p| layout::tier_of(p) == tier).enumerate() {
             let alias = format!("{}{i}", alias_letter(tier));
-            if attach(&alias, &p)? {
+            if attach(&alias, p)? {
                 aliases.push((tier, alias));
-                attached.push(p);
+                attached.push(p.clone());
             }
         }
     }

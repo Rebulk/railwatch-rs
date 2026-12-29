@@ -366,18 +366,19 @@ impl Config {
                 as usize;
         let enforce_quota = get("enforce_quota", &["RAILWATCH_ENFORCE_QUOTA"]).is_some_and(|v| truthy(&v));
         let d = crate::storage::retention::Tiers::default();
+        let log_days = num(get("log_retention_days", &["RAILWATCH_LOG_RETENTION_DAYS"]), "log_retention_days", d.log_days as u64)?;
+        if log_days > crate::storage::retention::MAX_LOG_DAYS as u64 {
+            return Err(format!("log_retention_days must be at most {}", crate::storage::retention::MAX_LOG_DAYS));
+        }
         let tiers = crate::storage::retention::Tiers {
             detail_days: num(get("detail_retention_days", &["RAILWATCH_DETAIL_RETENTION_DAYS"]), "detail_retention_days", d.detail_days as u64)? as i64,
             core_days_max: num(get("core_retention_days_max", &["RAILWATCH_CORE_RETENTION_DAYS_MAX"]), "core_retention_days_max", d.core_days_max as u64)?
                 as i64,
-            log_days: num(get("log_retention_days", &["RAILWATCH_LOG_RETENTION_DAYS"]), "log_retention_days", d.log_days as u64)? as i64,
+            log_days: log_days as i64,
             exemplars_per_hour: num(get("exemplars_per_hour", &["RAILWATCH_EXEMPLARS_PER_HOUR"]), "exemplars_per_hour", d.exemplars_per_hour as u64)? as usize,
         };
         if tiers.detail_days < 1 || tiers.core_days_max < 1 {
             return Err("detail_retention_days and core_retention_days_max must be at least 1".into());
-        }
-        if tiers.log_days > crate::storage::retention::MAX_LOG_DAYS {
-            return Err(format!("log_retention_days must be at most {}", crate::storage::retention::MAX_LOG_DAYS));
         }
         let budget = crate::storage::budget::Budget {
             max_data_bytes: bytes(get("max_data_bytes", &["RAILWATCH_MAX_DATA_BYTES"]), "max_data_bytes")?,

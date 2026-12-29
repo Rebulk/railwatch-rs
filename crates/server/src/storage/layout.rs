@@ -91,13 +91,18 @@ impl Tier {
 /// day needs them smaller than a week.
 pub const LOG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Log files stay weekly from this many files on, whatever their size: a
-/// reader attaches every one (SQLITE_MAX_ATTACHED is 125).
+/// SQLITE_MAX_ATTACHED (.cargo/config.toml): the most files a reader opens.
+pub const MAX_FILES: usize = 125;
+
+/// Log files stay weekly from this many files on, whatever their size, to
+/// leave room under MAX_FILES.
 const MANY_FILES: usize = 90;
 
 /// The log file `day`'s rows go to: the newest of its week that starts by
 /// then, a new one from `day` on when that is over `full` bytes, or the
-/// week's first.
+/// week's first. A file that already has rows of `day` or later keeps taking
+/// them, so none holds a row from the day the next one starts: the disk
+/// budget goes by that to tell which files hold today's.
 pub fn log_file(dir: &Path, day: &str, full: u64) -> String {
     let monday = Tier::Logs.file_day(day);
     match days(dir, Tier::Logs).into_iter().rfind(|d| *d >= monday && d.as_str() <= day) {
@@ -105,7 +110,12 @@ pub fn log_file(dir: &Path, day: &str, full: u64) -> String {
         Some(d) => {
             let path = day_path(dir, Tier::Logs, &d);
             let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-            let roll = size(&path).max(size(&wal(&path))) >= full && all_files(dir).len() < MANY_FILES;
+            let started = || {
+                let _opening = opening();
+                let c = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                c.query_row("SELECT EXISTS (SELECT 1 FROM logs WHERE occurred_at >= ?)", [day], |r| r.get::<_, bool>(0))
+            };
+            let roll = size(&path).max(size(&wal(&path))) >= full && all_files(dir).len() < MANY_FILES && !started().unwrap_or(true);
             if roll { day.to_string() } else { d }
         }
         None => monday,
@@ -225,6 +235,22 @@ pub fn all_files(dir: &Path) -> Vec<PathBuf> {
         out.extend(days(dir, tier).into_iter().map(|d| day_path(dir, tier, &d)));
     }
     out
+}
+
+/// The files a reader opens: all of them, less the oldest log files past
+/// MAX_FILES. One file too many would fail every read of the environment.
+pub fn readable_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = all_files(dir);
+    let logs = files.iter().filter(|p| tier_of(p) == Tier::Logs).count();
+    let extra = files.len().saturating_sub(MAX_FILES).min(logs);
+    let first = files.len() - logs;
+    files.drain(first..first + extra);
+    files
+}
+
+/// The tier of one of `all_files`' paths, by its directory.
+pub fn tier_of(path: &Path) -> Tier {
+    DAY_TIERS.into_iter().find(|t| path.parent().is_some_and(|p| p.ends_with(t.dir()))).unwrap_or(Tier::Meta)
 }
 
 static OPENING: std::sync::RwLock<()> = std::sync::RwLock::new(());
@@ -354,10 +380,41 @@ mod tests {
         assert_eq!(log_file(&dir, "2026-10-14", LOG_FILE_BYTES), "2026-10-12");
         assert_eq!(log_file(&dir, "2026-10-14", 1), "2026-10-14", "full");
         assert_eq!(log_file(&dir, "2026-10-12", 1), "2026-10-12", "its own day stays together");
+        // Full in the middle of the 14th: that day's rows stay in one file.
+        let c = open_or_create(&day_path(&dir, Tier::Logs, "2026-10-12")).unwrap();
+        c.execute("INSERT INTO logs (level, message, occurred_at) VALUES ('info', 'x', '2026-10-14 10:00:00')", []).unwrap();
+        assert_eq!(log_file(&dir, "2026-10-14", 1), "2026-10-12");
+        assert_eq!(log_file(&dir, "2026-10-15", 1), "2026-10-15");
+        c.execute("DELETE FROM logs", []).unwrap();
+        drop(c);
         open_or_create(&day_path(&dir, Tier::Logs, "2026-10-14")).unwrap();
         assert_eq!(log_file(&dir, "2026-10-16", LOG_FILE_BYTES), "2026-10-14");
         assert_eq!(log_file(&dir, "2026-10-13", LOG_FILE_BYTES), "2026-10-12", "a late row");
         assert_eq!(log_file(&dir, "2026-10-19", 1), "2026-10-19", "the next week");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reader_leaves_out_the_oldest_logs_past_the_file_limit() {
+        let dir = std::env::temp_dir().join(format!("rw-layout-many-{}", crate::control::base58(8)));
+        let touch = |tier: Tier, from: &str, n: i64, step: i64| {
+            std::fs::create_dir_all(dir.join(tier.dir())).unwrap();
+            for i in 0..n {
+                std::fs::write(day_path(&dir, tier, &super::super::writer::shift_day(from, i * step)), "").unwrap();
+            }
+        };
+        touch(Tier::Core, "2026-07-01", 91, 1);
+        touch(Tier::Detail, "2026-09-22", 8, 1);
+        // What the longest log_days keeps fits beside them.
+        let weeks = (super::super::retention::MAX_LOG_DAYS + 7) / 7;
+        touch(Tier::Logs, "2026-04-06", weeks, 7);
+        assert_eq!(all_files(&dir).len(), MAX_FILES);
+        assert_eq!(readable_files(&dir), all_files(&dir));
+        touch(Tier::Logs, "2026-03-23", 2, 7);
+        assert_eq!(all_files(&dir).len(), MAX_FILES + 2);
+        let files = readable_files(&dir);
+        assert_eq!(files.len(), MAX_FILES);
+        assert_eq!(files[100], day_path(&dir, Tier::Logs, "2026-04-06"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

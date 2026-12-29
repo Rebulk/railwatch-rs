@@ -121,7 +121,7 @@ ingest_batches 2, no id twice; the retry answers `committed` (or
 | tier | files | default | knob |
 |---|---|---|---|
 | detail | `detail/<day>` | 7 days | `RAILWATCH_DETAIL_RETENTION_DAYS` |
-| logs | `logs/<monday>` | as core | `RAILWATCH_LOG_RETENTION_DAYS` (at most 180) |
+| logs | `logs/<monday>` | as core | `RAILWATCH_LOG_RETENTION_DAYS` (at most 168) |
 | core | `core/<day>` | the account's `retention_days` (30), capped | `RAILWATCH_CORE_RETENTION_DAYS_MAX` (90) |
 | rollups, release_health | meta, DELETE | 13 months | (PruneTelemetryJob's) |
 
@@ -138,9 +138,9 @@ marker in the core file's `ar_internal_metadata` makes the copy idempotent.
 **Logs have files of their own** because they are a small share of the bytes
 and wanted for longest. In the detail files they went with the queries: on
 rebulk-system about 20,000 lines a day, some 10 MB, were deleted with 6 GB of
-detail after a day. A file covers a week, so that 180 days of them fit
-`SQLITE_MAX_ATTACHED` beside the other tiers, and ends early once it is over
-256 MB, so that the size budget has something to delete on a server that logs
+detail after a day. A file covers a week, so that 168 days of them fit
+`SQLITE_MAX_ATTACHED` beside 90 days of core (a reader leaves out the oldest log
+files past that limit), and ends early, at a day's end, once it is over 256 MB, so that the size budget has something to delete on a server that logs
 a lot. Log lines written before this stay in the detail files and are read
 from there until those go. A server older than this does not read
 `logs/`: after a rollback those lines are missing until it is upgraded again.

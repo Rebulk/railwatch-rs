@@ -35,8 +35,9 @@ pub struct Tiers {
 }
 
 /// The most `log_days` may be: with the default 90 core and 7 detail days,
-/// 26 weeks of log files still fit SQLITE_MAX_ATTACHED (125).
-pub const MAX_LOG_DAYS: i64 = 180;
+/// 25 weeks of log files still fit layout::MAX_FILES (125): meta, 91 core,
+/// 8 detail and 25 log files.
+pub const MAX_LOG_DAYS: i64 = 168;
 
 impl Default for Tiers {
     fn default() -> Self {

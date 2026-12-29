@@ -153,7 +153,7 @@ pub fn export(dir: &Path, file: &Path) -> Result<Moved, String> {
     c.execute("DETACH DATABASE src", []).map_err(e)?;
     out.files += 1;
     for path in layout::all_files(dir).into_iter().skip(1) {
-        let tier = layout::DAY_TIERS.into_iter().find(|t| path.parent().is_some_and(|p| p.ends_with(t.dir()))).unwrap_or(Tier::Core);
+        let tier = layout::tier_of(&path);
         c.execute("ATTACH DATABASE ?1 AS src", [uri(&path)]).map_err(e)?;
         c.execute_batch("BEGIN").map_err(e)?;
         // Core files also hold exemplar child rows (detail tables).
