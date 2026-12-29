@@ -1249,6 +1249,9 @@ pub fn issue_api_token(
     if name.chars().count() > 100 {
         return invalid("name", "is too long (maximum is 100 characters)");
     }
+    if name.chars().any(char::is_control) {
+        return invalid("name", "has control characters");
+    }
     if scopes.is_empty() {
         return invalid("scopes", "can't be blank");
     }
@@ -1281,9 +1284,6 @@ pub struct OperatorToken<'a> {
 }
 
 pub fn issue_operator_token(tx: &Connection, new: &OperatorToken<'_>) -> ModelResult<(i64, String)> {
-    if new.name.chars().any(char::is_control) {
-        return invalid("name", "has control characters");
-    }
     if !["admin", "member"].contains(&new.role) {
         return invalid("role", "must be member or admin");
     }
@@ -1309,7 +1309,8 @@ pub fn revoke_api_token(tx: &Connection, id: i64) -> rusqlite::Result<bool> {
 pub fn list_api_tokens(control: &Control) -> rusqlite::Result<Vec<String>> {
     control.with(|c| {
         c.prepare(
-            "SELECT t.id || '  ' || t.name || '  user=' || COALESCE(u.email, '?') || '  account=' || COALESCE(a.slug, 'all') || '  scopes=' || t.scopes
+            // Quoted: a name with a line break must not look like two tokens.
+            "SELECT t.id || '  ' || json_quote(t.name) || '  user=' || COALESCE(u.email, '?') || '  account=' || COALESCE(a.slug, 'all') || '  scopes=' || t.scopes
                     || '  role=' || COALESCE(t.role_ceiling, 'own') || '  created=' || t.created_at || '  last_used=' || COALESCE(t.last_used_at, 'never')
                     || CASE WHEN t.revoked_at IS NOT NULL THEN '  REVOKED ' || t.revoked_at WHEN t.expires_at IS NULL THEN '  no expiry' ELSE '  expires=' || t.expires_at END
              FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id LEFT JOIN accounts a ON a.id = t.account_id ORDER BY t.id",

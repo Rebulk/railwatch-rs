@@ -97,7 +97,7 @@ impl Mcp<'_> {
                 Err(e) => return Ok(e.to_string()),
             };
             let g = group.as_deref();
-            let (b, f) = self.both(&env.slug, conn, |c| measure(c, kind, g, &before), |c| measure(c, kind, g, &after))?;
+            let (b, f) = self.both(&env.slug, conn, |c| measure_deploy(c, kind, g, &before), |c| measure_deploy(c, kind, g, &after))?;
             // The default pair is the latest two deploys, but an app that
             // deploys several times a day often has a route or job with no
             // traffic in one of them: compare around the newest deploy that
@@ -606,6 +606,18 @@ fn measure_count(conn: &Connection, kind: &str, group: Option<&str>, side: &Side
     binds.push(qt(side.range.0).into());
     binds.push(qt(side.range.1).into());
     Ok(db::query(conn, &sql, params_from_iter(binds))?.len())
+}
+
+/// `measure`, looking a day further on each side when the deploy's own time
+/// has none of its executions: a marker posted late, or again.
+fn measure_deploy(conn: &Connection, kind: &str, group: Option<&str>, side: &Side) -> rusqlite::Result<Measured> {
+    let found = measure(conn, kind, group, side)?;
+    if found.count > 0 || side.deploys.is_empty() {
+        return Ok(found);
+    }
+    let mut wider = clone_side(side);
+    wider.range = (side.range.0 - DAY, side.range.1 + DAY);
+    measure(conn, kind, group, &wider)
 }
 
 fn measure(conn: &Connection, kind: &str, group: Option<&str>, side: &Side) -> rusqlite::Result<Measured> {

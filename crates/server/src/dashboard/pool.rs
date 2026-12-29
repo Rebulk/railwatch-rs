@@ -310,19 +310,47 @@ impl ReadPools {
         Reader { conn: Some(c), pool }
     }
 
-    pub fn get(&self, slug: &str) -> rusqlite::Result<Reader> {
-        self.take(slug, true).map(|r| r.expect("waited for one"))
-    }
-
     /// A second reader for a caller that already holds one, to read two
     /// things at once. Never waits (two such callers would wait for each
-    /// other) and never takes the last one: None, and the caller reads one
-    /// after the other.
+    /// other), never takes the tenant's or the server's last one, and never
+    /// closes another tenant's: None, and the caller reads one after the
+    /// other.
     pub fn spare(&self, slug: &str) -> Option<Reader> {
-        self.take(slug, false).ok().flatten()
+        let pool = self.pools.lock().unwrap().get(slug)?.clone();
+        let popped = {
+            // Decided and taken under the same locks: two callers at once
+            // must not both see the same last-but-one.
+            let mut open = pool.open.lock().unwrap();
+            let mut idle = pool.idle.lock().unwrap();
+            let mut total = self.total.lock().unwrap();
+            let can_open = self.per_tenant.saturating_sub(*open).min(self.max_open.saturating_sub(*total));
+            if idle.len() + can_open < 2 {
+                return None;
+            }
+            let popped = idle.pop();
+            if popped.is_none() {
+                *open += 1;
+                *total += 1;
+            }
+            popped
+        };
+        let opened = match popped {
+            Some(mut c) => match c.days.as_mut() {
+                Some((dir, attached)) => crate::storage::reader::refresh(&c.conn, dir, attached).map(|_| c),
+                None => Ok(c),
+            },
+            None => open_pooled(&self.dir, slug),
+        };
+        match opened {
+            Ok(c) => Some(self.checked_out(c, pool)),
+            Err(_) => {
+                pool.closed(1);
+                None
+            }
+        }
     }
 
-    fn take(&self, slug: &str, wait: bool) -> rusqlite::Result<Option<Reader>> {
+    pub fn get(&self, slug: &str) -> rusqlite::Result<Reader> {
         let mut pools = self.pools.lock().unwrap();
         if self.forgotten.lock().unwrap().contains(slug) {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -341,12 +369,6 @@ impl ReadPools {
             .clone();
         drop(pools);
         loop {
-            if !wait {
-                let open = *pool.open.lock().unwrap();
-                if pool.idle.lock().unwrap().len() + self.per_tenant.saturating_sub(open) < 2 {
-                    return Ok(None);
-                }
-            }
             let popped = pool.idle.lock().unwrap().pop();
             if let Some(mut c) = popped {
                 // A day file was created or deleted since this reader attached.
@@ -357,7 +379,7 @@ impl ReadPools {
                     pool.closed(1);
                     return Err(e);
                 }
-                return Ok(Some(self.checked_out(c, pool)));
+                return Ok(self.checked_out(c, pool));
             }
             {
                 let mut open = pool.open.lock().unwrap();
@@ -368,7 +390,7 @@ impl ReadPools {
                         *total += 1;
                         drop((open, total));
                         return match open_pooled(&self.dir, slug) {
-                            Ok(c) => Ok(Some(self.checked_out(c, pool))),
+                            Ok(c) => Ok(self.checked_out(c, pool)),
                             Err(e) => {
                                 pool.closed(1);
                                 Err(e)
@@ -381,9 +403,6 @@ impl ReadPools {
                         continue;
                     }
                 }
-            }
-            if !wait {
-                return Ok(None);
             }
             let idle = pool.idle.lock().unwrap();
             let _unused = pool.ready.wait_timeout(idle, std::time::Duration::from_millis(50)).unwrap();

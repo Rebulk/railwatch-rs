@@ -62,8 +62,15 @@ fn an_operator_makes_and_revokes_a_token_and_the_trail_says_why() {
     assert_eq!((row.1.as_str(), row.2.as_str(), row.3), (r#"["mcp","read"]"#, "member", true));
 
     let (_, listed, _) = run(&dir, &["token", "list"]);
-    assert!(listed.contains("space  user=ada@example.com  account=acme"), "{listed}");
+    assert!(listed.contains("\"space\"  user=ada@example.com  account=acme"), "{listed}");
     assert!(!listed.contains(token) && !listed.contains(&control::digest(token)), "{listed}");
+
+    // A name from before names were checked cannot pass for another row.
+    c.with(|x| {
+        x.execute("INSERT INTO api_tokens (user_id, name, token_digest, created_at, updated_at) VALUES (1, 'a' || char(10) || '99  deploy', 'd', 'x', 'x')", [])
+    })
+    .unwrap();
+    assert_eq!(run(&dir, &["token", "list"]).1.lines().count(), 2);
 
     let id = row.0.to_string();
     assert!(run(&dir, &["token", "revoke", &id, "--reason", "Ada: done"]).0.status.success());
