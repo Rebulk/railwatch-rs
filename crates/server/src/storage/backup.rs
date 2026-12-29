@@ -467,10 +467,12 @@ pub type LastError = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 pub fn record_ok(data_dir: &Path) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // Renamed into place: a reader never finds it empty, which would say no
-    // backup has ever succeeded.
-    let (path, new) = (last_ok_path(data_dir), data_dir.join("backup-last-ok.new"));
+    // backup has ever succeeded. Each writer has its own temporary name:
+    // `railwatch backup` can run beside the server.
+    let (path, new) = (last_ok_path(data_dir), data_dir.join(format!("backup-last-ok.{}", uuid::Uuid::new_v4())));
     if let Err(e) = std::fs::write(&new, format!("{now}\n")).and_then(|()| std::fs::rename(&new, &path)) {
         tracing::error!(error = %e, "could not record the backup's time");
+        let _ = std::fs::remove_file(&new);
     }
 }
 
