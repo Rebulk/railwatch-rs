@@ -32,6 +32,8 @@ pub static BACKGROUND: AtomicU64 = AtomicU64::new(0);
 pub static INLINE: AtomicU64 = AtomicU64::new(0);
 /// The minute an incomplete inline checkpoint was last logged.
 static INCOMPLETE_WARNED: AtomicI64 = AtomicI64::new(-1);
+/// The minute a writer that never got to checkpoint was last logged.
+static BLOCKED_WARNED: AtomicI64 = AtomicI64::new(-1);
 
 struct Checkpointer {
     tx: Mutex<Sender<PathBuf>>,
@@ -61,10 +63,14 @@ fn checkpointer() -> &'static Checkpointer {
 /// A connection of its own for each request, closed right after: kept
 /// open, it would hold a day file that retention deletes. Never creates the
 /// file (one deleted since the request is skipped).
-fn checkpoint(path: &Path) -> rusqlite::Result<()> {
+///
+/// False when another connection is checkpointing the file right now (the
+/// rollup worker's writes keep SQLite's autocheckpoint). That is no failure:
+/// it copies the same frames, and the next commit past SOFT_PAGES asks again.
+fn checkpoint(path: &Path) -> rusqlite::Result<bool> {
     let c = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
-        Err(_) if !path.exists() => return Ok(()),
+        Err(_) if !path.exists() => return Ok(false),
         Err(e) => return Err(e),
     };
     c.busy_timeout(std::time::Duration::from_millis(100))?;
@@ -73,9 +79,24 @@ fn checkpoint(path: &Path) -> rusqlite::Result<()> {
     if std::env::var("RAILWATCH_SQLITE_SYNC").as_deref() == Ok("off") {
         c.execute_batch("PRAGMA synchronous = off;")?;
     }
-    c.wal_checkpoint_v2(Some(rusqlite::MAIN_DB), CheckpointMode::PASSIVE).map(drop)?;
-    BACKGROUND.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    match c.wal_checkpoint_v2(Some(rusqlite::MAIN_DB), CheckpointMode::PASSIVE) {
+        Ok(_) => {
+            BACKGROUND.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        Err(e) if busy(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn busy(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// True once a minute at most.
+fn first_this_minute(last: &AtomicI64) -> bool {
+    let now = crate::time::now_micros() / 60_000_000;
+    last.swap(now, Ordering::Relaxed) != now
 }
 
 fn request(path: &Path) {
@@ -92,28 +113,29 @@ pub fn install(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
         if pages >= HARD_PAGES {
             // Busy means the checkpointer is on this file right now: wait
             // for it (up to ~1 s), or the cap would not hold while it is slow.
+            let mut blocked = true;
             for _ in 0..100 {
                 match wal.checkpoint_v2(CheckpointMode::PASSIVE) {
                     Ok((log, done)) => {
                         INLINE.fetch_add(1, Ordering::Relaxed);
                         // A reader still needs the rest: the cap does not
                         // hold until it ends. Said once a minute at most.
-                        if done < log {
-                            let now = crate::time::now_micros() / 60_000_000;
-                            if INCOMPLETE_WARNED.swap(now, Ordering::Relaxed) != now {
-                                tracing::warn!(wal_pages = log, checkpointed = done, "WAL over its cap: a reader holds frames back");
-                            }
+                        if done < log && first_this_minute(&INCOMPLETE_WARNED) {
+                            tracing::warn!(wal_pages = log, checkpointed = done, "WAL over its cap: a reader holds frames back");
                         }
+                        blocked = false;
                         break;
                     }
-                    Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::DatabaseBusy => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
+                    Err(e) if busy(&e) => std::thread::sleep(std::time::Duration::from_millis(10)),
                     Err(e) => {
                         tracing::warn!(error = %e, "inline checkpoint failed");
+                        blocked = false;
                         break;
                     }
                 }
+            }
+            if blocked && first_this_minute(&BLOCKED_WARNED) {
+                tracing::warn!(file = %path.display(), wal_pages = pages, "WAL over its cap: another connection has been checkpointing this file for over a second");
             }
         } else if pages >= SOFT_PAGES {
             request(&path);
@@ -188,6 +210,38 @@ mod tests {
         let (log, done): (i64, i64) = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!(log, done);
         drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another connection in the middle of a checkpoint is not a failure
+    /// (production logged one several times a minute), and the thread
+    /// checkpoints as usual once it ends.
+    #[test]
+    fn a_checkpoint_already_running_elsewhere_is_not_a_failure() {
+        let dir = std::env::temp_dir().join(format!("rw-ckpt-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite3");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA journal_mode = wal; PRAGMA synchronous = off; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        // A reader on an old snapshot keeps a TRUNCATE checkpoint waiting,
+        // and it holds the checkpoint lock while it waits.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM t;").unwrap();
+        c.execute_batch("INSERT INTO t VALUES (2);").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+        // Again when this test's own checkpoint had the lock first.
+        let waiting = std::thread::spawn(move || while other.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap() != 0 {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while checkpoint(&path).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "the other checkpoint never took the lock");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        waiting.join().unwrap();
+        assert!(checkpoint(&path).unwrap(), "and the thread's own runs again");
+        drop((c, reader));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
