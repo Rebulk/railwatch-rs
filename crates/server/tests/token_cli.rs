@@ -78,9 +78,11 @@ fn an_operator_makes_and_revokes_a_token_and_the_trail_says_why() {
 
     let trail: Vec<(String, Option<String>, Option<String>)> = c
         .with(|x| {
-            x.prepare("SELECT action, source, request FROM audit_events WHERE action IN ('api_token.created', 'api_token.revoked') ORDER BY id")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect()
+            x.prepare(
+                "SELECT action, source, request FROM audit_events WHERE action IN ('api_token.created', 'api_token.revoked') AND label = 'space' ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
         })
         .unwrap();
     let through = Some("railwatch".to_string());
