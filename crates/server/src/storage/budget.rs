@@ -258,21 +258,19 @@ pub(super) fn file_bytes(path: &Path) -> u64 {
     main + wal + len("-shm")
 }
 
-/// The database size the WAL-index header (the first 48 bytes of -shm,
-/// stored twice, native byte order; sqlite.org/walformat.html) records:
-/// what the main file becomes once the WAL is checkpointed. None when the
-/// two copies differ (a writer is updating it) or it is not initialised.
+/// The database size in its WAL: what the main file becomes once the WAL is
+/// checkpointed. None when it cannot be read just now.
+///
+/// Asked of SQLite, never read from the -shm file: closing any descriptor of
+/// a file drops every POSIX lock the process holds on it, whoever took them.
+/// Reading the header that way left the server's databases looking unused,
+/// so the next process to open one (`sqlite3 -readonly` on the host) reset
+/// the WAL index under the server's mapping, which died of SIGBUS.
 fn wal_db_bytes(path: &Path) -> Option<u64> {
-    let mut h = [0u8; 96];
-    std::io::Read::read_exact(&mut std::fs::File::open(format!("{}-shm", path.display())).ok()?, &mut h).ok()?;
-    if h[..48] != h[48..] || h[12] == 0 {
-        return None;
-    }
-    let page = match u16::from_ne_bytes([h[14], h[15]]) {
-        1 => 65536,
-        n => n as u64,
-    };
-    Some(u32::from_ne_bytes([h[20], h[21], h[22], h[23]]) as u64 * page)
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(path, flags).ok()?;
+    let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).ok();
+    Some((one("PRAGMA page_count")? * one("PRAGMA page_size")?) as u64)
 }
 
 /// Bytes under `tenants_dir`, and its per-day environments. A single-file
@@ -597,6 +595,29 @@ mod tests {
 
     fn left(root: &Path, slug: &str, tier: Tier) -> Vec<String> {
         layout::days(&root.join(slug), tier)
+    }
+
+    /// Measuring a database leaves SQLite's locks on it: without them another
+    /// process takes it for unused and resets the WAL index this one maps.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn measuring_a_database_keeps_its_locks() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("rw-budget-locks-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("t.sqlite3");
+        let c = crate::tenants::open_tenant(&path).unwrap();
+        c.execute_batch("CREATE TABLE pad (x); INSERT INTO pad VALUES (randomblob(300000));").unwrap();
+        let shm = std::fs::metadata(root.join("t.sqlite3-shm")).unwrap().ino();
+        let locks = || std::fs::read_to_string("/proc/locks").unwrap().lines().filter(|l| l.contains(&format!(":{shm} "))).count();
+        let before = locks();
+        assert!(before > 0, "an open WAL database is locked");
+        let pages: u64 = c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+        assert_eq!(wal_db_bytes(&path), Some(pages * 4096), "the size in the WAL, not yet in the file");
+        assert!(file_bytes(&path) > 600_000);
+        assert_eq!(locks(), before);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
