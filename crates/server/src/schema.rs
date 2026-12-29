@@ -201,6 +201,17 @@ pub fn add_missing_columns(conn: &Connection) -> rusqlite::Result<usize> {
 /// and their requests are a seek; the request index has to be read for the
 /// whole window (docs/PERF.md, "One path over a long window").
 ///
+/// `idx_executions_notable`: the request index's columns for only the
+/// requests someone looks for: an error status, a second or longer,
+/// rate-limited, halted, or with unpermitted parameters. They are a
+/// percent or two of a busy app's, so a read of them over a long window
+/// (filter_query::NOTABLE) is a few megabytes, not the window.
+///
+/// `idx_executions_status` counts requests by status and seeks a rare one.
+/// `idx_executions_jobs`, `idx_visits_listing` and `idx_exceptions_browser`
+/// hold what list_jobs and list_sessions read of each row, which they
+/// otherwise fetch one page at a time (docs/PERF.md, "Other slow reads").
+///
 /// New files get them in `create_tenant`. Existing ones get them from
 /// `tenants::add_missing_indexes_in_background` after the server starts:
 /// building one takes the file's write lock, and a file without it answers
@@ -222,6 +233,27 @@ pub const ADDED_INDEXES: &[(&str, &str)] = &[
          json_extract(\"detail\", '$.tab_id'), \"status\", \"user_ref\") WHERE kind = 'request' AND json_extract(\"detail\", '$.session_id') IS NOT NULL",
     ),
     (
+        "idx_executions_notable",
+        "CREATE INDEX \"idx_executions_notable\" ON \"executions\" (\"occurred_at\", \"status\", \"method\", \"name\", \"group_hash\", \"duration\", \
+         \"user_ref\", \"app_tenant\", \"execution_id\", \"exception_preview\", json_extract(\"detail\", '$.ip'), json_extract(\"detail\", '$.user_agent'), \
+         json_extract(\"detail\", '$.path'), json_extract(\"detail\", '$.headers.\"Cf-Ipcountry\"'), json_type(\"detail\", '$.rate_limited'), \
+         json_extract(\"detail\", '$.rate_limited.name'), json_extract(\"detail\", '$.halted_callback'), \
+         json_array_length(\"detail\", '$.unpermitted_parameters'), json_extract(\"detail\", '$.unpermitted_parameters'), \
+         json_extract(\"detail\", '$.redirect_to'), json_extract(\"detail\", '$.response_size')) \
+         WHERE kind = 'request' AND (\"status\" >= 400 OR \"duration\" >= 1000000 OR json_type(\"detail\", '$.rate_limited') NOT IN ('null', 'false') \
+         OR json_extract(\"detail\", '$.halted_callback') != '' OR json_array_length(\"detail\", '$.unpermitted_parameters') > 0)",
+    ),
+    ("idx_executions_status", "CREATE INDEX \"idx_executions_status\" ON \"executions\" (\"status\", \"occurred_at\") WHERE kind = 'request'"),
+    (
+        "idx_executions_jobs",
+        "CREATE INDEX \"idx_executions_jobs\" ON \"executions\" (\"occurred_at\", \"group_hash\", \"queue\", \"queue_latency\") WHERE kind = 'job_attempt'",
+    ),
+    (
+        "idx_visits_listing",
+        "CREATE INDEX \"idx_visits_listing\" ON \"visits\" (\"occurred_at\", \"session_id\", \"tab_id\", \"status\", \"user_ref\") WHERE session_id IS NOT NULL",
+    ),
+    ("idx_exceptions_browser", "CREATE INDEX \"idx_exceptions_browser\" ON \"exceptions\" (\"occurred_at\") WHERE source = 'browser'"),
+    (
         "idx_executions_paths",
         "CREATE INDEX \"idx_executions_paths\" ON \"executions\" (json_extract(\"detail\", '$.path'), \"occurred_at\") WHERE kind = 'request'",
     ),
@@ -232,6 +264,21 @@ pub const ADDED_INDEXES: &[(&str, &str)] = &[
 pub const REQUEST_INDEX: &str = "idx_executions_requests";
 /// The path index's name (ADDED_INDEXES).
 pub const PATH_INDEX: &str = "idx_executions_paths";
+/// The indexes of the requests worth a look, by status, of jobs, of a
+/// session's visits and of browser exceptions (ADDED_INDEXES).
+pub const NOTABLE_INDEX: &str = "idx_executions_notable";
+pub const STATUS_INDEX: &str = "idx_executions_status";
+pub const JOBS_INDEX: &str = "idx_executions_jobs";
+pub const VISITS_INDEX: &str = "idx_visits_listing";
+pub const BROWSER_INDEX: &str = "idx_exceptions_browser";
+
+/// The hint for a day file that does not have the added index `index` yet:
+/// the request index, for those that read requests, or none. Without it the
+/// planner reads every row's `detail` from the table.
+pub fn hint_without(conn: &Connection, db: &str, index: &str) -> rusqlite::Result<Option<&'static str>> {
+    let requests = [NOTABLE_INDEX, STATUS_INDEX].contains(&index);
+    Ok(if requests && has_index(conn, db, REQUEST_INDEX)? { Some(REQUEST_INDEX) } else { None })
+}
 /// The session indexes' names (ADDED_INDEXES).
 pub const SESSION_INDEX: &str = "idx_executions_sessions";
 pub const VISIT_SESSION_INDEX: &str = "idx_visits_sessions";

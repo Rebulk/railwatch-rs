@@ -764,6 +764,14 @@ events.
     day without it is read through the request index and gives the same
     rows. Rolling back is safe: an older release ignores it. Cost:
     docs/PERF.md, "One path over a long window".
+18. **Five more small indexes** (`schema::ADDED_INDEXES`), built like #14's
+    and as safe to roll back: `idx_executions_notable` (#14's columns, only
+    for requests with an error status, of a second or longer, rate-limited,
+    halted or with unpermitted parameters), `idx_executions_status` (status
+    and time of every request), `idx_executions_jobs`, `idx_visits_listing`
+    and `idx_exceptions_browser` (what `list_jobs` and `list_sessions` read).
+    A day without them is read through #14's index or the planner's, with the
+    same rows. Cost: docs/PERF.md, "Other slow reads".
 
 ## Process
 

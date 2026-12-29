@@ -981,6 +981,7 @@ impl Pass {
         let sums: Vec<String> = (0..=5).map(|c| format!("SUM(c{c}) AS c{c}")).collect();
         let rows = requests_aggregate(
             conn,
+            crate::schema::STATUS_INDEX,
             (from, to),
             &format!("SELECT {} FROM {{t}} WHERE {WINDOW}", classes.join(", ")),
             &format!("SELECT {} FROM {{u}}", sums.join(", ")),
@@ -1056,6 +1057,10 @@ impl Pass {
             binds.extend(one.binds);
         }
         flagged.and(format!("({})", ors.join(" OR ")), binds);
+        if let Some(from) = filter_query::notable_index(conn)? {
+            flagged.and(filter_query::NOTABLE, vec![]);
+            flagged.from = Some(from);
+        }
         p.capped.flags = request_scan::scan(conn, &flagged, SUMMARY_SCAN, |r| {
             let count = |m: &mut HashMap<String, i64>, k: &str| {
                 if m.len() < 1_000 || m.contains_key(k) {
@@ -1082,24 +1087,26 @@ impl Pass {
     }
 }
 
-/// A window's requests, on the request index (`?1` and `?2` its bounds).
+/// A window's requests, on one of the request indexes (`?1` and `?2` its bounds).
 const WINDOW: &str = "\"executions\".\"kind\" = 'request' AND \"executions\".\"occurred_at\" BETWEEN ?1 AND ?2";
 
 /// `inner` (a statement over `{t}`, the requests table, filtered by
-/// WINDOW) over [from, to] on the request index. On a per-day tenant each
+/// WINDOW) over [from, to] on `index`, a request index that holds its columns. On a per-day tenant each
 /// day file runs it on its own rows and `outer` combines them over `{u}`
 /// (storage::reader::aggregate_hinted: through the views SQLite would
 /// aggregate the union's rows); on a single file `inner` alone runs, so
 /// `outer` names the same columns. A file without the index reads without
 /// the hint.
-fn requests_aggregate(conn: &Connection, (from, to): (i64, i64), inner: &str, outer: &str) -> rusqlite::Result<Vec<db::Rec>> {
+fn requests_aggregate(conn: &Connection, index: &str, (from, to): (i64, i64), inner: &str, outer: &str) -> rusqlite::Result<Vec<db::Rec>> {
     let binds: [rusqlite::types::Value; 2] = [qt(from).into(), qt(to).into()];
-    let index = crate::schema::REQUEST_INDEX;
     let hint = crate::storage::reader::Hint { window: (from, to), inside: index, outside: index };
     if let Some(rows) = crate::storage::reader::aggregate_hinted(conn, "executions", hint, inner, outer, &binds)? {
         return Ok(rows);
     }
-    let table = filter_query::request_index(conn)?.unwrap_or_else(|| "\"executions\"".into());
+    let table = match filter_query::added_index(conn, "executions", index)? {
+        Some(table) => table,
+        None => filter_query::request_index(conn)?.unwrap_or_else(|| "\"executions\"".into()),
+    };
     db::query(conn, &inner.replace("{t}", &table), rusqlite::params_from_iter(binds.iter()))
 }
 
@@ -1112,6 +1119,7 @@ fn addresses(conn: &Connection, from: i64, to: i64) -> rusqlite::Result<HashMap<
     let ip = filter_query::detail_sql("executions", "$.ip");
     let rows = requests_aggregate(
         conn,
+        crate::schema::REQUEST_INDEX,
         (from, to),
         &format!(
             "SELECT ip, COUNT(*) AS n, SUM(ce) AS ce FROM (SELECT {ip} AS ip, \"executions\".\"status\" BETWEEN 400 AND 499 AS ce \

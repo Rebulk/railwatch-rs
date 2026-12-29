@@ -895,6 +895,17 @@ pub fn requests(conn: &Connection, p: &Parsed, from: i64, to: i64) -> rusqlite::
     } else if c.from.is_none() && !c.none {
         c.from = match seek(conn, p, (lo, hi))? {
             Some(from) => Some(from),
+            None if notable(p) => {
+                let from = notable_index(conn)?;
+                if from.is_some() {
+                    c.and(NOTABLE, vec![]);
+                }
+                // A single file without it reads as it did.
+                match from {
+                    None if has_request_keys(p) => request_index(conn)?,
+                    from => from,
+                }
+            }
             None if p.field("path").is_some() || p.field("probe") == Some("true") => match path_seek(conn, p, (lo, hi))? {
                 Some(from) => Some(from),
                 None => request_index(conn)?,
@@ -935,12 +946,45 @@ fn seek(conn: &Connection, p: &Parsed, (lo, hi): (i64, i64)) -> rusqlite::Result
             best = Some((n, index));
         }
     }
+    // A rare status (3xx, 0xx; 4xx and 5xx are NOTABLE's).
+    if best.is_none()
+        && !notable(p)
+        && let Some(v) = p.field("status")
+        && added_index(conn, "executions", crate::schema::STATUS_INDEX)?.is_some()
+    {
+        let mut c = window_requests(lo, hi);
+        let ranges: Vec<(i64, i64)> = v.split('|').filter_map(|x| status_range(Some(x))).collect();
+        let ors = vec!["\"executions\".\"status\" BETWEEN ? AND ?"; ranges.len()].join(" OR ");
+        c.and(format!("({ors})"), ranges.iter().flat_map(|(lo, hi)| [Sql::from(*lo), Sql::from(*hi)]).collect());
+        let n = count_up_to(conn, crate::schema::STATUS_INDEX, &c, SEEK_MAX + 1)?;
+        if n <= SEEK_MAX {
+            best = Some((n, crate::schema::STATUS_INDEX));
+        }
+    }
     let Some((n, index)) = best else { return Ok(None) };
     let enough = n * SEEK_COST;
     if count_up_to(conn, "index_executions_on_kind_and_occurred_at", &window_requests(lo, hi), enough)? < enough {
         return Ok(None);
     }
     Ok(Some(format!("\"executions\" INDEXED BY {index}")))
+}
+
+/// `idx_executions_notable`'s own condition (schema::ADDED_INDEXES), written
+/// as the index has it: SQLite uses a partial index for a statement that
+/// repeats its WHERE. `notable` says which queries it adds nothing to.
+pub const NOTABLE: &str = "(\"executions\".\"status\" >= 400 OR \"executions\".\"duration\" >= 1000000 \
+     OR json_type(\"executions\".\"detail\", '$.rate_limited') NOT IN ('null', 'false') \
+     OR json_extract(\"executions\".\"detail\", '$.halted_callback') != '' \
+     OR json_array_length(\"executions\".\"detail\", '$.unpermitted_parameters') > 0)";
+
+/// Whether every request `p` matches is one of NOTABLE's.
+fn notable(p: &Parsed) -> bool {
+    let only = |k: &str, f: &dyn Fn(&str) -> bool| p.field(k).is_some_and(|v| alternatives(v).next().is_some() && alternatives(v).all(f));
+    only("status", &|v| status_range(Some(v)).is_some_and(|(lo, _)| lo >= 400))
+        || only("min_ms", &|v| v.parse::<f64>().is_ok_and(|ms| ms >= 1000.0))
+        || ["rate_limited", "halted", "unpermitted"].iter().any(|k| only(k, &|v| v != "false"))
+        // Refused is a 4xx, or a redirect by a before_action.
+        || only("outcome", &|v| v == "refused" || v == "error")
 }
 
 /// Distinct paths a file may have for `path_seek` to step through them,
@@ -1074,7 +1118,13 @@ pub fn visit_session_index(conn: &Connection) -> rusqlite::Result<Option<String>
     added_index(conn, "visits", crate::schema::VISIT_SESSION_INDEX)
 }
 
-fn added_index(conn: &Connection, table: &str, index: &str) -> rusqlite::Result<Option<String>> {
+/// `"executions" INDEXED BY idx_executions_notable`, as `session_index`; the
+/// statement needs NOTABLE among its conditions.
+pub fn notable_index(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    added_index(conn, "executions", crate::schema::NOTABLE_INDEX)
+}
+
+pub fn added_index(conn: &Connection, table: &str, index: &str) -> rusqlite::Result<Option<String>> {
     let usable = crate::storage::reader::is_union(conn) || crate::schema::has_index(conn, "main", index)?;
     Ok(usable.then(|| format!("\"{table}\" INDEXED BY {index}")))
 }
