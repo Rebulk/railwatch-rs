@@ -88,6 +88,7 @@ pub fn prune(dir: &Path, meta: &Connection, tiers: Tiers, retention_days: i64, n
 
     let agg = crate::time::utc_seconds_string(crate::jobs::prune::thirteen_months_ago(now_micros / 1_000_000));
     let cutoff = crate::time::quoted_date_micros(core_cutoff);
+    let types = crate::jobs::prune::rollup_types(meta)?;
     meta.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> rusqlite::Result<()> {
         for day in &detail_expired {
@@ -103,7 +104,7 @@ pub fn prune(dir: &Path, meta: &Connection, tiers: Tiers, retention_days: i64, n
         // PruneTelemetryJob's aggregate cutoff (13 months), and the people
         // not seen within core retention. Small tables; plain DELETEs.
         // query_shapes are kept (docs/DIFFERENCES.md, storage #5).
-        out.rollups = meta.execute("DELETE FROM rollups WHERE bucket < ?", [&agg])?;
+        out.rollups = crate::jobs::prune::delete_rollups(meta, &types, &agg)?;
         meta.execute("DELETE FROM release_health WHERE bucket < ?", [&agg])?;
         out.people = meta.execute("DELETE FROM people WHERE last_seen_at < ?", [&cutoff])?;
         Ok(())

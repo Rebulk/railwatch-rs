@@ -21,6 +21,11 @@ tag is a release candidate (marked pre-release, not "latest", so
 - `railwatch token list`, `create` and `revoke`: tokens for programs, made on
   the server without a dashboard sign-in. A change needs a reason, which the
   audit trail keeps.
+- The server no longer drops its own locks on the telemetry databases every
+  time it measures them. Opening one from outside, even with
+  `sqlite3 -readonly`, could crash it.
+- Ingest no longer waits for the retention pass at each start, which scanned
+  every rollup under the write lock (42 seconds on a 2 GB file).
 - Backups finish on a database that is written to all the time. SQLite
   started the copy again after every write from ingest, so a large, busy
   environment kept the disk busy without end and no later environment was

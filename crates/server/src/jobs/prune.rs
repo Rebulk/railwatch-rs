@@ -95,7 +95,7 @@ pub fn prune(control: &Control, w: &Connection, env: i64) -> Result<Pruned, Stri
         w.execute("DELETE FROM sessions WHERE occurred_at >= ? AND occurred_at < ?", params![time::utc_seconds_string(h), time::utc_seconds_string(h + 3600)])
             .map_err(e)?;
     }
-    out.rollups = w.execute("DELETE FROM rollups WHERE bucket < ?", [&agg]).map_err(e)?;
+    out.rollups = rollup_types(w).and_then(|types| delete_rollups(w, &types, &agg)).map_err(e)?;
     w.execute("DELETE FROM release_health WHERE bucket < ?", [&agg]).map_err(e)?;
     w.execute("DELETE FROM people WHERE last_seen_at < ?", [&cutoff]).map_err(e)?;
     w.execute("DELETE FROM ingest_batches WHERE received_at < ?", [&cutoff]).map_err(e)?;
@@ -103,6 +103,27 @@ pub fn prune(control: &Control, w: &Connection, env: i64) -> Result<Pruned, Stri
     w.execute("DELETE FROM health_samples WHERE sampled_at < ?", [&cutoff]).map_err(e)?;
     w.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(e)?;
     Ok(out)
+}
+
+/// The record types that have rollups, one seek each.
+pub fn rollup_types(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "WITH RECURSIVE t(r) AS (SELECT MIN(record_type) FROM rollups \
+         UNION ALL SELECT (SELECT MIN(record_type) FROM rollups WHERE record_type > t.r) FROM t WHERE t.r IS NOT NULL) \
+         SELECT r FROM t WHERE r IS NOT NULL",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect()
+}
+
+const DELETE_ROLLUPS: &str = "DELETE FROM rollups WHERE record_type = ?1 AND bucket < ?2";
+
+/// Deletes the rollups before `before`, type by type: their index leads with
+/// the type, so `bucket < ?` alone read the whole table under the write
+/// lock. On a 2 GB meta file that held up ingest for 42 s at every start,
+/// with nothing to delete.
+pub fn delete_rollups(conn: &Connection, types: &[String], before: &str) -> rusqlite::Result<usize> {
+    types.iter().map(|t| conn.execute(DELETE_ROLLUPS, [t.as_str(), before])).sum()
 }
 
 /// The per-day layout's prune: whole files (storage::retention).
@@ -172,6 +193,33 @@ pub fn after_trim(control: &Control, work: &std::sync::mpsc::Sender<super::Tenan
 
 #[cfg(test)]
 mod tests {
+    /// Every type's old rollups go and the newer stay, on a seek: a scan of
+    /// the table holds the write lock for as long as it takes.
+    #[test]
+    fn old_rollups_are_deleted_by_a_seek_per_type() {
+        let dir = std::env::temp_dir().join(format!("rw-prune-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = crate::tenants::open_tenant(&dir.join("t.sqlite3")).unwrap();
+        assert!(super::rollup_types(&c).unwrap().is_empty());
+        for (i, t) in ["request", "job_attempt", "visit"].iter().enumerate() {
+            for bucket in ["2025-01-01 00:00:00", "2025-06-01 00:00:00", "2026-01-01 00:00:00"] {
+                c.execute(
+                    "INSERT INTO rollups (record_type, group_hash, name, bucket) VALUES (?1, ?2, 'n', ?3)",
+                    rusqlite::params![t, format!("g{i}"), bucket],
+                )
+                .unwrap();
+            }
+        }
+        let types = super::rollup_types(&c).unwrap();
+        assert_eq!(types, ["job_attempt", "request", "visit"]);
+        assert_eq!(super::delete_rollups(&c, &types, "2025-06-01 00:00:00").unwrap(), 3, "strictly before");
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM rollups WHERE bucket >= '2025-06-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 6);
+        let plan: String = c.query_row(&format!("EXPLAIN QUERY PLAN {}", super::DELETE_ROLLUPS), ["request", "2025"], |r| r.get(3)).unwrap();
+        assert!(plan.contains("(record_type=? AND bucket<?)"), "{plan}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn thirteen_months_clamps_month_end() {
         // 2026-03-31 12:00 -> 2025-02-28 12:00 (Active Support clamps the day).
