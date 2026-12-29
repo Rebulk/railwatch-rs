@@ -46,6 +46,8 @@ pub struct Facts<'a> {
     /// warn-or-worse log lines, already shaped.
     pub warnings: Vec<Value>,
     pub dropped_records: Option<i64>,
+    /// Children the app chose not to send (`railwatch_sample_details`).
+    pub details_omitted: Option<i64>,
     pub has_profile: bool,
 }
 
@@ -371,6 +373,11 @@ fn notes(f: &Facts, split: &TimeSplit, n_plus_ones: usize) -> Vec<String> {
             "The app dropped {d} child records after the first ones (its per-execution buffer was full): the timeline and these totals are incomplete."
         ));
     }
+    if let Some(n) = f.details_omitted {
+        out.push(format!(
+            "The app records only a share of this route's details, and this was a routine run: its {n} child records were not sent. Its duration and counters are exact; explain_route reads the runs that kept theirs."
+        ));
+    }
     out
 }
 
@@ -581,8 +588,15 @@ mod tests {
             source: Some("app/services/documents.rb:511".into()),
             count: 5,
         }];
-        let s =
-            execution_summary(&Facts { duration_ms: 3670.0, entries: &entries, n_plus_ones: &n1, warnings: vec![], dropped_records: None, has_profile: false });
+        let s = execution_summary(&Facts {
+            duration_ms: 3670.0,
+            entries: &entries,
+            n_plus_ones: &n1,
+            warnings: vec![],
+            dropped_records: None,
+            details_omitted: None,
+            has_profile: false,
+        });
 
         let t = &s["time_ms"];
         assert_eq!((t["sql"].as_f64(), t["transactions"].as_f64()), (Some(84.0), Some(3000.0)));
@@ -617,6 +631,7 @@ mod tests {
             n_plus_ones: &[],
             warnings: vec![],
             dropped_records: Some(7),
+            details_omitted: None,
             has_profile: true,
         });
         // A profile spans the whole execution; it is not tracked time.
