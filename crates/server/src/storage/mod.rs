@@ -22,6 +22,7 @@
 pub mod backup;
 pub mod budget;
 pub mod checkpoint;
+pub mod compact;
 pub mod exemplars;
 pub mod export;
 pub mod layout;

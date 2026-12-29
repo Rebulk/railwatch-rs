@@ -64,6 +64,16 @@ struct DayFile {
     last_used: u64,
     /// When a transaction last touched it.
     used_at: std::time::Instant,
+    /// The file `conn` has open, to tell it from one put in its place.
+    inode: u64,
+}
+
+/// `path`'s inode; 0 when it is gone (or where there are none).
+fn inode(path: &Path) -> u64 {
+    #[cfg(unix)]
+    return std::fs::metadata(path).map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m));
+    #[cfg(not(unix))]
+    0
 }
 
 pub struct DayWriter {
@@ -87,6 +97,8 @@ pub struct DayWriter {
     fallback_day: String,
     /// Bytes committed since take_written (budget::take_written).
     written: u64,
+    /// layout::replacements when `files` were last known to be current.
+    replacements: u64,
 }
 
 /// What recovery undid.
@@ -114,6 +126,7 @@ impl DayWriter {
             clock: 0,
             fallback_day: today(),
             written: 0,
+            replacements: layout::replacements(),
         };
         let r = w.recover()?;
         if r.rows > 0 {
@@ -196,6 +209,14 @@ impl DayWriter {
         self.meta.execute_batch("BEGIN IMMEDIATE")?;
         self.in_txn.clear();
         self.drop_deleted();
+        // A day rewritten since (storage::compact, which holds meta's lock to
+        // do it) is another file: a row written to the old one is lost.
+        let replacements = layout::replacements();
+        if replacements != self.replacements {
+            let dir = &self.dir;
+            self.files.retain(|f| f.inode == inode(&layout::day_path(dir, f.tier, &f.day)));
+            self.replacements = replacements;
+        }
         self.hwm = self.committed.clone();
         self.fallback_day = today();
         Ok(())
@@ -300,13 +321,22 @@ impl DayWriter {
             && !layout::day_path(&self.dir, tier, day).exists()
         {
             self.files[i].conn = self.create(tier, day)?;
+            self.files[i].inode = inode(&layout::day_path(&self.dir, tier, day));
             self.files[i].seq.clear();
         }
         let i = match self.files.iter().position(|f| f.tier == tier && f.day == day) {
             Some(i) => i + 1,
             None => {
                 let conn = self.create(tier, day)?;
-                self.files.push(DayFile { tier, day: day.to_string(), conn, seq: HashMap::new(), last_used: 0, used_at: std::time::Instant::now() });
+                self.files.push(DayFile {
+                    tier,
+                    day: day.to_string(),
+                    conn,
+                    seq: HashMap::new(),
+                    last_used: 0,
+                    used_at: std::time::Instant::now(),
+                    inode: inode(&layout::day_path(&self.dir, tier, day)),
+                });
                 self.files.len()
             }
         };

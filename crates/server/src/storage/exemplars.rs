@@ -39,6 +39,7 @@ const ERRORED: &str = "(CASE kind \
 
 /// Copies the exemplars of `day` from its detail file into its core file.
 pub fn copy(dir: &Path, day: &str, slowest: usize) -> rusqlite::Result<Copied> {
+    let _rewriting = layout::rewriting().lock().unwrap_or_else(|e| e.into_inner());
     let core_path = layout::day_path(dir, Tier::Core, day);
     let detail_path = layout::day_path(dir, Tier::Detail, day);
     if !core_path.is_file() || !detail_path.is_file() {

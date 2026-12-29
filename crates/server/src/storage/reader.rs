@@ -36,7 +36,7 @@ pub fn schema_changed() {
     SCHEMA_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn schema_generation() -> u64 {
+pub fn schema_generation() -> u64 {
     SCHEMA_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -109,6 +109,8 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
     // Read before the views are built: a widen racing this build bumps the
     // generation after, so the next refresh rebuilds.
     let generation = schema_generation();
+    // Until the views are built, which reads every file's schema.
+    let _opening = layout::opening();
     let meta = layout::meta_path(dir);
     let core = layout::days(dir, Tier::Core);
     let detail = layout::days(dir, Tier::Detail);
@@ -590,7 +592,9 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(ids, vec![1, 2]);
-        assert!(!refresh(&conn, &dir, &mut attached).unwrap());
+        // Other tests running meanwhile may change a schema of their own.
+        let generation = attached.1;
+        assert!(!refresh(&conn, &dir, &mut attached).unwrap() || attached.1 != generation);
         open_or_create(&day_path(&dir, Tier::Core, "2026-10-15")).unwrap();
         assert!(refresh(&conn, &dir, &mut attached).unwrap());
         assert_eq!(attached.0.len(), 6);
