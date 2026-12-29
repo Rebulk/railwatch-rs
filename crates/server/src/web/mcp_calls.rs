@@ -45,16 +45,16 @@ pub(super) struct Call<'a> {
 }
 
 /// Best effort: a call never fails because it could not be recorded.
-pub(super) fn record(call: &Call<'_>, now: i64) {
+pub(super) fn record(call: &Call<'_>, now_micros: i64) {
     if let Some(dir) = DIR.get()
-        && let Err(e) = append(dir, call, now)
+        && let Err(e) = append(dir, call, now_micros)
     {
         tracing::warn!(error = %e, "could not record an MCP call");
     }
 }
 
-fn append(dir: &Path, call: &Call<'_>, now: i64) -> std::io::Result<()> {
-    let at = crate::time::iso8601(now);
+fn append(dir: &Path, call: &Call<'_>, now_micros: i64) -> std::io::Result<()> {
+    let at = crate::time::iso8601(now_micros.div_euclid(1_000_000));
     // Only names the tool has: an unknown one is the caller's own text.
     let known = super::definitions().tools.iter().find(|t| t["name"] == call.tool);
     let args: Vec<&String> = call.args.keys().filter(|k| known.is_some_and(|t| t["inputSchema"]["properties"].get(k.as_str()).is_some())).collect();
@@ -97,8 +97,8 @@ struct Tally {
 
 /// `railwatch mcp-calls`: the last `days`, a row per tool and window, the
 /// most time spent first.
-pub fn report(data_dir: &Path, days: i64, now: i64) -> std::io::Result<String> {
-    let since = crate::time::iso8601(now - days * 86_400);
+pub fn report(data_dir: &Path, days: i64, now_micros: i64) -> std::io::Result<String> {
+    let since = crate::time::iso8601(now_micros.div_euclid(1_000_000) - days * 86_400);
     let mut tallies: BTreeMap<(String, String), Tally> = BTreeMap::new();
     let files = match files(&dir(data_dir)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
@@ -152,7 +152,9 @@ pub fn report(data_dir: &Path, days: i64, now: i64) -> std::io::Result<String> {
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_798_000_000;
+    const NOW: i64 = 1_798_000_000 * SECOND;
+    const SECOND: i64 = 1_000_000;
+    const DAY: i64 = 86_400 * SECOND;
 
     fn call(dir: &Path, tool: &str, args: Value, outcome: &'static str, ms: u64, at: i64) {
         let call = Call { tool, args: args.as_object().unwrap(), outcome, took: Duration::from_millis(ms), bytes: 2048 };
@@ -170,7 +172,7 @@ mod tests {
             call(&d, "query_requests", json!({"q": "user:ada@example.com", "window": "7d", "ada@example.com": 1}), "ok", ms, NOW);
         }
         call(&d, "query_requests", json!({"window": "ada@example.com"}), "refused", 1, NOW);
-        call(&d, "list_issues", json!({}), "ok", 5, NOW - 8 * 86_400);
+        call(&d, "list_issues", json!({}), "ok", 5, NOW - 8 * DAY);
         let text: String = files(&d).unwrap().iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
         assert!(!text.contains("ada"), "{text}");
         assert!(text.contains(r#""args":["q","window"]"#), "{text}");
@@ -182,9 +184,23 @@ mod tests {
         assert!(report(&data, 9, NOW).unwrap().contains("list_issues"));
         // Old months go when a new one starts.
         for m in 1..=6 {
-            call(&d, "list_issues", json!({}), "ok", 5, NOW + m * 31 * 86_400);
+            call(&d, "list_issues", json!({}), "ok", 5, NOW + m * 31 * DAY);
         }
         assert_eq!(files(&d).unwrap().len(), KEEP_FILES);
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Through a real call, as the server makes it: the file is named after
+    /// the month and the report finds the call in its window.
+    #[test]
+    fn a_tool_call_is_recorded_in_its_month() {
+        use super::super::tests::{NOW, seeded};
+        let f = seeded("calls");
+        record_to(&f.dir);
+        f.tool("list_applications", json!({}));
+        let names: Vec<String> = files(&dir(&f.dir)).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["2026-10.jsonl"]);
+        assert!(report(&f.dir, 1, NOW).unwrap().contains("list_applications"));
+        assert!(report(&f.dir, 1, NOW + 2 * DAY).unwrap().starts_with("0 MCP tool calls"));
     }
 }
