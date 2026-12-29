@@ -11,6 +11,9 @@ tag is a release candidate (marked pre-release, not "latest", so
   successful backup, one a day while it lasts, and one when they work again.
   No alert rule is needed. A server with several accounts names the one to
   tell in `RAILWATCH_OPERATOR_ACCOUNT`.
+- `RAILWATCH_MAX_DATA_BYTES` counts a batch before its sender is answered. A
+  sender that sent again at once could have one more batch written over the
+  limit.
 - Requests recorded without their details (`railwatch_sample_details` in the
   gem) say so on their page and in `get_execution`, and `explain_route`
   works from the ones that kept theirs.
