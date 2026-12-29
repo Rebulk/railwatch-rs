@@ -27,6 +27,8 @@ use crate::dashboard::db::{self, Rec, jf, qt};
 use crate::dashboard::rb;
 
 const DAY: i64 = 24 * 3_600_000_000;
+/// How long two deploys may both answer requests.
+const OVERLAP: i64 = 3_600_000_000;
 /// Executions read per side for the numbers.
 const SIDE_ROWS: usize = 20_000;
 /// Executions per side whose queries and N+1s are diffed.
@@ -94,8 +96,8 @@ impl Mcp<'_> {
                 Ok(s) => s,
                 Err(e) => return Ok(e.to_string()),
             };
-            let b = measure(conn, kind, group.as_deref(), &before)?;
-            let f = measure(conn, kind, group.as_deref(), &after)?;
+            let g = group.as_deref();
+            let (b, f) = self.both(&env.slug, conn, |c| measure(c, kind, g, &before), |c| measure(c, kind, g, &after))?;
             // The default pair is the latest two deploys, but an app that
             // deploys several times a day often has a route or job with no
             // traffic in one of them: compare around the newest deploy that
@@ -470,9 +472,11 @@ fn recorded_side(d: &Deploy, all: &[Deploy], now: i64) -> Side {
     Side {
         label: d.deploy.clone(),
         deploys: values,
-        // Records stamped with the deploy, wherever they fall: a rolling
-        // deploy overlaps the previous one.
-        range: (d.deployed_at - DAY, next.map_or(now, |n| n + DAY)),
+        // A rolling deploy overlaps the previous one, and its marker can come
+        // after its first requests. No index leads with the deploy, so every
+        // other deploy's request in the range is read too: a day either side
+        // was 600k rows on a busy app to find a few minutes' worth.
+        range: (d.deployed_at - OVERLAP, next.map_or(now, |n| n + OVERLAP)),
         exclusive_to: false,
         meta: crate::obj! {
             "deploy" => d.deploy.clone(), "ref" => d.ref_.as_deref().map(|r| rb::first_chars(r, 12).to_string()), "name" => d.name.clone(),

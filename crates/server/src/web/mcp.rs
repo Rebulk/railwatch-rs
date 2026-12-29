@@ -1166,6 +1166,25 @@ impl Mcp<'_> {
     /// `environment.with_telemetry { ... }` over the tenant's read connection
     /// (an empty schema-only database when the environment has none yet,
     /// as create_telemetry_database would leave it).
+    /// Runs `a` on `conn` and `b` on a spare reader at the same time, or on
+    /// `conn` afterwards when none is free.
+    fn both<A, B: Send>(
+        &self,
+        slug: &str,
+        conn: &Connection,
+        a: impl FnOnce(&Connection) -> rusqlite::Result<A>,
+        b: impl FnOnce(&Connection) -> rusqlite::Result<B> + Send,
+    ) -> rusqlite::Result<(A, B)> {
+        let spare = self.env.tenants.layout(slug).and_then(|_| self.env.readers.spare(slug));
+        let Some(other) = spare else { return Ok((a(conn)?, b(conn)?)) };
+        std::thread::scope(|s| {
+            let b = s.spawn(move || b(&other));
+            let a = a(conn);
+            let b = b.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Ok((a?, b?))
+        })
+    }
+
     fn with_telemetry<T>(&self, env: &EnvRow, f: impl FnOnce(&Connection) -> R<T>) -> R<T> {
         with_tenant(self.env, &env.slug, f)
     }

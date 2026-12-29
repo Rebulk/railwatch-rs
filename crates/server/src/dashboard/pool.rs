@@ -311,6 +311,18 @@ impl ReadPools {
     }
 
     pub fn get(&self, slug: &str) -> rusqlite::Result<Reader> {
+        self.take(slug, true).map(|r| r.expect("waited for one"))
+    }
+
+    /// A second reader for a caller that already holds one, to read two
+    /// things at once. Never waits (two such callers would wait for each
+    /// other) and never takes the last one: None, and the caller reads one
+    /// after the other.
+    pub fn spare(&self, slug: &str) -> Option<Reader> {
+        self.take(slug, false).ok().flatten()
+    }
+
+    fn take(&self, slug: &str, wait: bool) -> rusqlite::Result<Option<Reader>> {
         let mut pools = self.pools.lock().unwrap();
         if self.forgotten.lock().unwrap().contains(slug) {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -329,6 +341,12 @@ impl ReadPools {
             .clone();
         drop(pools);
         loop {
+            if !wait {
+                let open = *pool.open.lock().unwrap();
+                if pool.idle.lock().unwrap().len() + self.per_tenant.saturating_sub(open) < 2 {
+                    return Ok(None);
+                }
+            }
             let popped = pool.idle.lock().unwrap().pop();
             if let Some(mut c) = popped {
                 // A day file was created or deleted since this reader attached.
@@ -339,7 +357,7 @@ impl ReadPools {
                     pool.closed(1);
                     return Err(e);
                 }
-                return Ok(self.checked_out(c, pool));
+                return Ok(Some(self.checked_out(c, pool)));
             }
             {
                 let mut open = pool.open.lock().unwrap();
@@ -350,7 +368,7 @@ impl ReadPools {
                         *total += 1;
                         drop((open, total));
                         return match open_pooled(&self.dir, slug) {
-                            Ok(c) => Ok(self.checked_out(c, pool)),
+                            Ok(c) => Ok(Some(self.checked_out(c, pool))),
                             Err(e) => {
                                 pool.closed(1);
                                 Err(e)
@@ -363,6 +381,9 @@ impl ReadPools {
                         continue;
                     }
                 }
+            }
+            if !wait {
+                return Ok(None);
             }
             let idle = pool.idle.lock().unwrap();
             let _unused = pool.ready.wait_timeout(idle, std::time::Duration::from_millis(50)).unwrap();
@@ -387,6 +408,23 @@ mod tests {
 
     fn sqlite_fds(root: &Path) -> usize {
         std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter(|t| t.starts_with(root)).count()
+    }
+
+    /// Two callers each holding a reader and wanting a second must not wait
+    /// for each other, and the last reader is left for somebody else.
+    #[test]
+    fn a_spare_reader_is_never_the_last_and_never_waited_for() {
+        let root = tenants("spare", &["a"]);
+        let pools = ReadPools::new(root.clone(), 3);
+        let first = pools.get("a").unwrap();
+        let second = pools.spare("a").expect("one of two left");
+        assert!(pools.spare("a").is_none(), "the last one stays");
+        let third = pools.get("a").unwrap();
+        assert!(pools.spare("a").is_none());
+        drop((first, second));
+        assert!(pools.spare("a").is_some(), "returned readers are spare again");
+        drop(third);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A reader idle past the timeout is closed, with its file handles, and

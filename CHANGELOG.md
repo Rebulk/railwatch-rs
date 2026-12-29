@@ -15,6 +15,9 @@ tag is a release candidate (marked pre-release, not "latest", so
 - Railwatch now runs its dashboard, APIs, ingest routes and background
   jobs in one Laravel Rust application with Inertia 3. Existing databases,
   cookies, tokens, SDKs and Action Cable clients continue to work.
+- `security_summary` and `compare` read their two sides at the same time when
+  readers are free, and `compare` no longer reads a day of other deploys'
+  requests on each side.
 - Detector scans no longer hold the server's shared database connection while
   they read telemetry. On a large install that stopped sign-ins, MCP calls and
   `/up` for up to a minute and a half every ten minutes.
