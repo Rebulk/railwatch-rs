@@ -448,7 +448,7 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     late(&mut w, 10_000 + n);
                     n += 1;
-                    std::thread::sleep(Duration::from_millis(if n % 5 == 0 { 120 } else { 1 }));
+                    std::thread::sleep(Duration::from_millis(if n % 40 == 0 { 700 } else { 1 }));
                     if n % 20 == 0 {
                         w = DayWriter::open(&dir).unwrap();
                     }
@@ -471,7 +471,7 @@ mod tests {
             }
             let started = Instant::now();
             let mut rewrites = 0;
-            while started.elapsed() < Duration::from_secs(6) {
+            while rewrites < 4 && started.elapsed() < Duration::from_secs(40) {
                 // A checkpoint empties the WAL when no reader is in the way.
                 let _ = crate::tenants::open_tenant(&path).and_then(|c| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
                 if matches!(compact(&dir, DAY), Ok(Outcome::Done { .. })) {
@@ -483,7 +483,7 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             (writer.join().unwrap(), rewrites)
         });
-        assert!(rewrites > 0, "rewritten at least once under load");
+        assert!(rewrites >= 2, "{rewrites} rewrites while {written} rows came in");
         let c = read_only(&path).unwrap();
         assert_eq!(count(&c), 2_000 + written, "after {rewrites} rewrites");
         assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
