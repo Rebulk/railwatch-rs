@@ -552,7 +552,7 @@ fn restore() -> ExitCode {
 // setup
 
 fn mcp_calls(days: i64) -> ExitCode {
-    match railwatch_server::web::mcp::calls::report(&config().data_dir, days, railwatch_server::time::now_micros() / 1_000_000) {
+    match railwatch_server::web::mcp::calls::report(&config().data_dir, days, railwatch_server::time::now_micros()) {
         Ok(r) => {
             print!("{r}");
             ExitCode::SUCCESS

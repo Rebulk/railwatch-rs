@@ -3467,7 +3467,7 @@ mod tests {
     pub(super) const NOW: i64 = 1_792_000_000_000_000;
 
     pub(super) struct Seeded {
-        dir: std::path::PathBuf,
+        pub(super) dir: std::path::PathBuf,
         pub(super) c: Control,
         tenants: crate::tenants::Tenants,
         readers: crate::dashboard::pool::ReadPools,
