@@ -559,7 +559,9 @@ uploaded once, after it closes (two days old). `sudo -u railwatch
 railwatch backup` runs a pass now. Details and the restore proof:
 docs/STORAGE.md, "Backups".
 
-When no pass has succeeded for an hour, Railwatch sends one alert ("Backups
+When no pass has succeeded for an hour (or three intervals, if
+`BACKUP_INTERVAL_SECONDS` makes that longer; and not in the first 15 minutes
+after a start), Railwatch sends one alert ("Backups
 stopped", with why the last try failed), again each day it lasts, and one
 when a backup succeeds again. It needs no alert rule: it goes to every
 enabled integration the account's alert rules use, or, once you add a rule

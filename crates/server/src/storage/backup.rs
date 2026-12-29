@@ -466,7 +466,12 @@ pub type LastError = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
 pub fn record_ok(data_dir: &Path) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let _ = std::fs::write(last_ok_path(data_dir), format!("{now}\n"));
+    // Renamed into place: a reader never finds it empty, which would say no
+    // backup has ever succeeded.
+    let (path, new) = (last_ok_path(data_dir), data_dir.join("backup-last-ok.new"));
+    if let Err(e) = std::fs::write(&new, format!("{now}\n")).and_then(|()| std::fs::rename(&new, &path)) {
+        tracing::error!(error = %e, "could not record the backup's time");
+    }
 }
 
 /// The backup thread: one pass every `interval_secs`, errors logged.

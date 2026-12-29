@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::alerts::integration::KINDS;
 use crate::alerts::{as_hash, outbox};
 use crate::rjson::Value;
 use crate::storage::backup::{self, LastError};
@@ -119,9 +120,12 @@ impl BackupWatch {
 
     fn tell(&self, c: &Connection, to: Vec<(Option<i64>, i64)>, event: &str, message: String) -> rusqlite::Result<usize> {
         let payload = Value::Hash(as_hash(crate::rhash! { "message" => message.clone() }));
+        // All or none: the next check reads one row as everyone having been told.
+        let tx = c.unchecked_transaction()?;
         for (rule, integration) in &to {
-            outbox::create(c, *rule, *integration, event, None, &payload, "pending", None)?;
+            outbox::create(&tx, *rule, *integration, event, None, &payload, "pending", None)?;
         }
+        tx.commit()?;
         if !to.is_empty() {
             tracing::warn!(event, integrations = to.len(), message, "backup watch");
         }
@@ -130,16 +134,17 @@ impl BackupWatch {
 }
 
 /// (rule, integration): the account's `backups_stopped` rules, or without any
-/// each integration its other rules use. One alert per integration.
+/// each integration its other rules use. One alert per integration, of the
+/// kinds alerts are delivered to (an imported Linear one is not).
 fn recipients(c: &Connection, account: i64) -> rusqlite::Result<Vec<(Option<i64>, i64)>> {
     let rules = |own: bool| -> rusqlite::Result<Vec<(Option<i64>, i64)>> {
         c.prepare_cached(
             "SELECT CASE WHEN ?2 THEN MIN(r.id) END, r.integration_id FROM alert_rules r \
              JOIN applications ap ON ap.id = r.application_id JOIN integrations i ON i.id = r.integration_id \
-             WHERE ap.account_id = ?1 AND i.account_id = ?1 AND i.enabled = 1 AND (NOT ?2 OR r.event = ?3) \
+             WHERE ap.account_id = ?1 AND i.account_id = ?1 AND i.enabled = 1 AND i.kind IN (SELECT value FROM json_each(?4)) AND (NOT ?2 OR r.event = ?3) \
              GROUP BY r.integration_id ORDER BY r.integration_id",
         )?
-        .query_map(params![account, own, STOPPED], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![account, own, STOPPED, serde_json::json!(KINDS).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
     };
     let own = rules(true)?;
@@ -312,8 +317,29 @@ mod tests {
         // Both hear that it is over.
         f.ok_at(T0 + 100_000);
         assert_eq!(f.check(&w, T0 + 100_001), 2);
-        // A disabled integration is not a way to tell anyone.
-        f.c.conn().execute("UPDATE integrations SET enabled = 0", []).unwrap();
-        assert!(w.unheard(&f.c.conn()).unwrap().is_some());
+        // Neither one alerts are not delivered to nor a disabled one is a
+        // way to tell anyone.
+        assert_eq!(w.unheard(&f.c.conn()).unwrap(), None);
+        for off in ["kind = 'linear'", "kind = 'webhook', enabled = 0"] {
+            f.c.conn().execute(&format!("UPDATE integrations SET {off}"), []).unwrap();
+            assert!(w.unheard(&f.c.conn()).unwrap().is_some(), "{off}");
+        }
+    }
+
+    #[test]
+    fn one_alert_that_cannot_be_written_leaves_none() {
+        let f = F::new("atomic");
+        let (account, app, _) = f.account("acme");
+        let second = f.integration(account);
+        f.rule(app, second, "new_issue");
+        f.ok_at(T0);
+        f.c.conn()
+            .execute_batch(&format!("CREATE TRIGGER no BEFORE INSERT ON alerts WHEN NEW.integration_id = {second} BEGIN SELECT RAISE(ABORT, 'no'); END;"))
+            .unwrap();
+        let w = f.watch(None, T0);
+        assert!(w.check(&f.c.conn(), T0 + 4000).is_err());
+        assert!(f.sent().is_empty(), "the next check tells both");
+        f.c.conn().execute_batch("DROP TRIGGER no").unwrap();
+        assert_eq!(f.check(&w, T0 + 4060), 2);
     }
 }
