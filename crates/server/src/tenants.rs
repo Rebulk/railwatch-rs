@@ -263,6 +263,7 @@ impl Tenants {
 }
 
 pub fn open_tenant(path: &Path) -> rusqlite::Result<Connection> {
+    let _opening = crate::storage::layout::opening();
     let fresh = !path.exists();
     let mut conn = Connection::open(path)?;
     schema::configure(&conn)?;
@@ -376,6 +377,7 @@ pub fn widen_until_done(mut paths: Vec<PathBuf>, every: Duration) {
             // not come back as an empty file (no tables), which every union
             // reader of that environment would then fail on.
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+            let _rewriting = crate::storage::layout::rewriting().lock().unwrap_or_else(|e| e.into_inner());
             let result = Connection::open_with_flags(path, flags).and_then(|c| {
                 schema::configure(&c)?;
                 schema::add_missing_columns(&c)
@@ -464,6 +466,7 @@ pub fn add_missing_indexes(tenants_dir: &Path, now_micros: i64, pause: Duration)
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     let mut pass = IndexPass::default();
     let lacks = |p: &Path| {
+        let _opening = crate::storage::layout::opening();
         let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         Connection::open_with_flags(p, ro)
             .and_then(|c| {
@@ -483,6 +486,7 @@ pub fn add_missing_indexes(tenants_dir: &Path, now_micros: i64, pause: Duration)
         // Never create: a day retention just deleted must not come back empty.
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let started = Instant::now();
+        let _rewriting = crate::storage::layout::rewriting().lock().unwrap_or_else(|e| e.into_inner());
         let result = Connection::open_with_flags(&path, flags).and_then(|c| {
             schema::configure(&c)?;
             let built = schema::add_missing_indexes(&c)?;
@@ -521,6 +525,7 @@ pub fn add_missing_indexes(tenants_dir: &Path, now_micros: i64, pause: Duration)
                 tracing::warn!(file = %path.display(), error = %e, "cannot build the request index yet; that day reads without it until a later pass");
             }
         }
+        drop(_rewriting);
         std::thread::sleep(pause);
     }
     pass

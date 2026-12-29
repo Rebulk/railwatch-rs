@@ -992,6 +992,44 @@ file cold on the slow disk, 2 s on the fast one. Write cost not measured
 on its own; the path index, about the size of the status one, was 1.6 µs of
 CPU a request.
 
+## Finished days, rewritten (from main 2ba4c09)
+
+A cold read of an index costs one disk read for nearly every page, because a
+day's rows were written live and its B-trees are interleaved; memory-mapped,
+each of those reads is 128 KB. `list_tenants` over 7d read 3.4 GB to use about
+240 MB of index.
+
+`storage::compact` rewrites a finished day with `VACUUM INTO` (docs/STORAGE.md,
+"Finished days, rewritten").
+
+### Results (ms, cold)
+
+`bench/perf/selective.py`, 9 day files of 480k requests a day, the same
+binary before and after `VACUUM INTO` on every file. In production the two
+newest days are not rewritten yet, so a window that ends now gains less.
+
+| case | as written | MiB read | rewritten | MiB read |
+|---|---:|---:|---:|---:|
+| security_summary, 24h | 11362 | 2777 | 1354 | 317 |
+| security_summary, 7d | stopped at 30 s | 6279 | 6311 | 1130 |
+| list_tenants, 24h | 14296 | 1526 | 1344 | 78 |
+| list_tenants, 7d | stopped at 30 s | 3406 | 6680 | 241 |
+| a tenth of all requests, path, 7d | stopped at 30 s | 2696 | 5920 | 479 |
+| `status:5xx`, search_requests, 7d | 4301 | 491 | 441 | 25 |
+| `path:/mcp/oauth*`, 7d | 3750 | 421 | 1214 | 128 |
+| no filter, user, 7d | 5470 | 456 | 1359 | 58 |
+| list_jobs, 7d | 1819 | 193 | 537 | 37 |
+| one user, 7d | 2693 | 301 | 2070 | 256 |
+
+Warm times are the same. The files shrank 4%. One 1 GB day took 11.8 s cold,
+without the pauses.
+
+### Not done
+
+Mapping the files off (`mmap_size = 0`) was measured on the files as written:
+selective reads fetched 18 MiB for 343 and took 30-40% less time, but
+security_summary at 24h went from 17 s to over 30 s, as nothing reads ahead.
+
 ## Compact agent output (from main 4bcf959)
 
 Security reads were mostly repeats: on rebulk-system, `search_requests

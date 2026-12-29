@@ -88,6 +88,7 @@ pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
 /// been and how long the last one took.
 fn copy(src: &Path, dst: &Path, step_pages: i32, mut after_step: impl FnMut(u32, std::time::Duration)) -> rusqlite::Result<()> {
     use rusqlite::backup::{Backup, StepResult};
+    let opening = layout::opening();
     let from = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     from.busy_timeout(std::time::Duration::from_secs(10))?;
     let _ = std::fs::remove_file(dst);
@@ -97,6 +98,7 @@ fn copy(src: &Path, dst: &Path, step_pages: i32, mut after_step: impl FnMut(u32,
     // The read starts the transaction's snapshot; BEGIN alone does not.
     from.execute_batch("BEGIN")?;
     from.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+    drop(opening);
     {
         let b = Backup::new(&from, &mut to)?;
         let mut steps = 0u32;
@@ -121,7 +123,7 @@ fn copy(src: &Path, dst: &Path, step_pages: i32, mut after_step: impl FnMut(u32,
 
 /// Writes `path`'s pages out and drops them from the page cache: a snapshot
 /// is read once more, and would otherwise push out the pages dashboards read.
-fn forget_pages(path: &Path) {
+pub(super) fn forget_pages(path: &Path) {
     #[cfg(target_os = "linux")]
     if let Ok(f) = std::fs::File::open(path) {
         use std::os::fd::AsRawFd;
@@ -377,6 +379,7 @@ pub fn bucket_slugs<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<Strin
 }
 
 fn has_exemplars(file: &Path) -> bool {
+    let _opening = layout::opening();
     Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| super::exemplars::done(&c)).unwrap_or(false)
 }
 

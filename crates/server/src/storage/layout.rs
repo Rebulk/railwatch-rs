@@ -157,6 +157,61 @@ pub fn all_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+static OPENING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static REWRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held from opening a day file to the first read of it, by whatever opens
+/// one: SQLite takes the -wal and -shm by name at that read, and
+/// storage::compact must not put another file under the name in between.
+/// Never while holding another, nor while waiting for meta's write lock.
+pub fn opening() -> std::sync::RwLockReadGuard<'static, ()> {
+    OPENING.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For storage::compact: waits up to `wait` for every `opening` to end, and
+/// keeps new ones out.
+pub fn nobody_opening(wait: std::time::Duration) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+    let started = std::time::Instant::now();
+    loop {
+        match OPENING.try_write() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if started.elapsed() >= wait => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+}
+
+/// Held by what writes to an old day file outside an ingest transaction
+/// (exemplars, the index pass), from opening it to its last commit.
+pub fn rewriting() -> &'static std::sync::Mutex<()> {
+    &REWRITING
+}
+
+/// `rewriting`, waited for up to `wait`.
+pub fn rewriting_within(wait: std::time::Duration) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let started = std::time::Instant::now();
+    loop {
+        match REWRITING.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if started.elapsed() >= wait => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+}
+
+/// storage::compact put another file under a day's name.
+pub fn replaced() {
+    REPLACED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many times `replaced` ran, for who keeps day files open.
+pub fn replacements() -> u64 {
+    REPLACED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Opens (creating if needed) a gem-schema file for writing. Creation goes
 /// through a temporary name and a rename, so a reader listing the directory
 /// never attaches a file whose schema is half written.

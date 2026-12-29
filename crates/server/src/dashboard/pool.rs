@@ -188,8 +188,12 @@ impl Drop for Reader {
 }
 
 impl Pooled {
+    /// A day file it attaches is gone, or was replaced since (or widened:
+    /// the next checkout would attach again anyway).
     fn attaches_deleted(&self) -> bool {
-        self.days.as_ref().is_some_and(|(_, (attached, _))| attached.iter().any(|f| !f.exists()))
+        self.days
+            .as_ref()
+            .is_some_and(|(_, (attached, generation))| *generation != crate::storage::reader::schema_generation() || attached.iter().any(|f| !f.exists()))
     }
 }
 

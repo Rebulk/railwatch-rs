@@ -87,6 +87,8 @@ pub struct DayWriter {
     fallback_day: String,
     /// Bytes committed since take_written (budget::take_written).
     written: u64,
+    /// layout::replacements when `files` were last known to be current.
+    replacements: u64,
 }
 
 /// What recovery undid.
@@ -114,6 +116,7 @@ impl DayWriter {
             clock: 0,
             fallback_day: today(),
             written: 0,
+            replacements: layout::replacements(),
         };
         let r = w.recover()?;
         if r.rows > 0 {
@@ -196,6 +199,13 @@ impl DayWriter {
         self.meta.execute_batch("BEGIN IMMEDIATE")?;
         self.in_txn.clear();
         self.drop_deleted();
+        // A day rewritten since (storage::compact, which holds meta's lock to
+        // do it) is another file: a row written to the old one is lost.
+        let replacements = layout::replacements();
+        if replacements != self.replacements {
+            self.files.clear();
+            self.replacements = replacements;
+        }
         self.hwm = self.committed.clone();
         self.fallback_day = today();
         Ok(())

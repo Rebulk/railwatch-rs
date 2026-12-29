@@ -165,6 +165,25 @@ its own. Source maps count (per environment) but are bounded by
 count against the budget but are never trimmed (split them). Every deletion
 and every crossing is logged (docs/SELF-HOST.md, "Disk budget").
 
+## Finished days, rewritten
+
+Rows arrive live, so a day's core file grows as thirty B-trees at once and
+their pages end up interleaved over the whole file. Two UTC days after a day
+began, `storage::compact` rewrites its core file once with `VACUUM INTO`: the
+same rows, each table and index in one piece. The result is an ordinary
+tenant file; an older release reads it like any other.
+
+The copy is checked (same schema, same row counts, `quick_check`), flushed,
+and renamed over the original while meta's write lock is held, which every
+ingest transaction takes. If anything was written to the day since the copy
+began, the copy is dropped and the day tried again an hour later. Connections
+that have the old file open keep reading it until they close.
+
+It works at half the disk's time, newest day first, and leaves 2 GB free
+beside a copy. A file under 16 MB is left alone, and so are detail files,
+which live a few days. The environment variable `RAILWATCH_COMPACT_DAYS=off`
+turns it off. Measurements: docs/PERF.md, "Finished days, rewritten".
+
 ## Backups (decision 4)
 
 Off unless `RAILWATCH_BACKUP_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID` and

@@ -268,6 +268,7 @@ pub(super) fn file_bytes(path: &Path) -> u64 {
 /// the WAL index under the server's mapping, which died of SIGBUS.
 fn wal_db_bytes(path: &Path) -> Option<u64> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let _opening = layout::opening();
     let c = Connection::open_with_flags(path, flags).ok()?;
     let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).ok();
     Some((one("PRAGMA page_count")? * one("PRAGMA page_size")?) as u64)
