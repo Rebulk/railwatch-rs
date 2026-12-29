@@ -495,6 +495,11 @@ impl Control {
         })
     }
 
+    /// Whether ingest is turned away over quota (`enforce_quota`).
+    pub fn enforces_quota(&self) -> bool {
+        self.enforce_quota
+    }
+
     /// Environment#count_events!: the ledger row for the month, then the
     /// cached counter and last_seen_at, forward only (CACHE_FORWARD,
     /// LAST_SEEN_FORWARD), aggregated per second by followups.rs.

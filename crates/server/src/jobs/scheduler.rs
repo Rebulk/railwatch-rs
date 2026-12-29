@@ -221,7 +221,7 @@ impl Maintenance {
                 }
             }
             Operation::Quota => {
-                detectors::quota_check(&control.conn(), now).map_err(failed)?;
+                detectors::quota_check(&control.conn(), control.enforces_quota(), now).map_err(failed)?;
             }
             Operation::AutoResolve => {
                 detectors::auto_resolve(&control.conn(), now).map_err(failed)?;

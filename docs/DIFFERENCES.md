@@ -628,6 +628,7 @@ events.
    two cloud-only pages (dashboard, usage) say "no quota on self-hosted" /
    "no event quota" instead of "of 1000000.0M". Rails has no unlimited plan
    (its largest is 250M), so this is a frontend edit, not a ported prop.
+   The 80% and 100% quota alerts are not sent then either.
 10. **Usage's control props** (`account`, `environment_events`, `db_bytes`)
     are now sent; before, the page read the shared `account` prop, which has
     no quota. `environment_events` is this month's ledger row (Rails'
