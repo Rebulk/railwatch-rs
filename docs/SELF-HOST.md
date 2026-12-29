@@ -486,6 +486,17 @@ redirect URI to register, Google's signing keys reachable); **DNS** for the publ
 means renewal is failing); **backups** reach the bucket and the last
 successful pass is recent. Exit status 1 if anything failed.
 
+## `railwatch mcp-calls`
+
+What agents' tool calls cost: a row per MCP tool and window with the number
+of calls, the median, 95th percentile and longest time, the size of the
+results, and how many were stopped at the time limit (`timeout`), refused for
+their arguments (`refused`), cut to the size limit (`cut`) or failed
+(`error`). `--days N` (default 7, at most 92). It reads
+`<data_dir>/mcp-calls/<yyyy-mm>.jsonl`, one line per call: tool, argument
+names, window, outcome, milliseconds, bytes. No argument's value is kept, nor
+who called. The newest four months stay.
+
 ## Sign in with Google
 
 Optional. With a Google OAuth client configured, the sign-in and sign-up
