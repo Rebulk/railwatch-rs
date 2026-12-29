@@ -21,6 +21,12 @@ tag is a release candidate (marked pre-release, not "latest", so
 - `railwatch token list`, `create` and `revoke`: tokens for programs, made on
   the server without a dashboard sign-in. A change needs a reason, which the
   audit trail keeps.
+- One user's or tenant's requests over 7 or 30 days are found directly
+  instead of by reading every request in the window, which on a busy app ran
+  into the 30-second limit (`query_requests`, `search_requests`, the API and
+  the dashboard's requests page).
+- A read stopped at the 30-second limit says so and how to narrow it. It was
+  "Internal error" from MCP tools and a 500 elsewhere.
 - Detector scans no longer hold the server's shared database connection while
   they read telemetry. On a large install that stopped sign-ins, MCP calls and
   `/up` for up to a minute and a half every ten minutes.

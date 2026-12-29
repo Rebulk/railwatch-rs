@@ -843,6 +843,57 @@ each, the totals and exceptions the rest.
   take the 20 LIKEs off every request; "Security reads" above weighed it
   against a write path and kept the LIKEs.
 
+## One user over a long window (from main ca155fb)
+
+`query_requests` with `q user:...` over 7d or 30d ran into the 30-second
+limit on production, while the same call without a filter answered in 6 s.
+Traffic had grown to ~480k requests a day (20k an hour), 11-45x the tenants
+measured above. The request index leads with `occurred_at`, so a filter reads
+every request of the window; without one the scan stops at the newest
+200,000, but a filter that matches few rows never reaches that and reads on.
+
+### What changed
+
+`filter_query::seek`: a `user:` or `tenant:` that names few of the window's
+requests reads them through the index that leads with it
+(`idx_executions_people`, `idx_executions_kind_tenant_cursor`; both are in
+every file, so nothing is migrated). A seek costs a page per row, so the
+matches are first counted on that index, up to 20,000, and the window has to
+hold 16 times as many requests; both counts stop as soon as they know.
+Otherwise the request index is read as before.
+
+### Method
+
+`bench/perf/selective.py`: 9 day files, 480k requests a day in 8 of them, written in time
+order through every index, 9.5 GB. Cold: the files evicted, a fresh
+page-replay, one call. Warm: the median of 3. A Takt worker with 6 GB of
+memory (production's limit) and 8 cores. The answers of both binaries are
+compared and are the same.
+
+### Results (ms)
+
+| case | before cold | MiB read | warm | after cold | MiB read | warm |
+|---|---:|---:|---:|---:|---:|---:|
+| user (no requests), day x path, 30d | 14493 | 8033 | 288 | 64 | 8 | 1 |
+| user, path x day, 30d | 7116 | 8033 | 297 | 371 | 328 | 8 |
+| user, path x user, 7d | 6039 | 7028 | 263 | 351 | 288 | 7 |
+| three users, user x tenant, 7d | 6226 | 7028 | 310 | 338 | 292 | 6 |
+| search_requests user, 7d | 11965 | 7028 | 261 | 427 | 288 | 7 |
+| ip_activity with user, 7d | 11147 | 7028 | 263 | 420 | 288 | 4 |
+| a tenth of all requests, path, 7d | 4362 | 4188 | 449 | 5479 | 4226 | 458 |
+| `path:/mcp/oauth*`, path x status, 7d | 6071 | 7028 | 299 | 6159 | 7028 | 305 |
+| `path:/mcp/oauth*`, path x status, 24h | 1233 | 1014 | 45 | 1086 | 1014 | 46 |
+| no filter, user, 7d | 1132 | 429 | 342 | 961 | 429 | 325 |
+
+- The cost is reading from disk: warm, the whole window is 0.3 s. The
+  worker's disk is several times faster than production's, where the same
+  reads take over 30 s. MiB read is the measure that carries over. It is
+  far more than the index: the index's pages lie between the rows', and
+  mmap reads ahead around each.
+- Not faster: a user who made much of the traffic (the scan is the cheaper
+  plan), and filters on fields only the request index holds (`path:`, `ip:`,
+  `ua:`, `status:`) with no `user:` or `tenant:` beside them.
+
 ## Compact agent output (from main 4bcf959)
 
 Security reads were mostly repeats: on rebulk-system, `search_requests

@@ -1371,3 +1371,11 @@ Here (`jobs/detectors.rs`, `check_scheduled_tasks`):
    `now - 5m`, so a follow-up deploy never un-excuses an earlier deploy's
    skipped tick and a task that stays broken after a deploy is still caught on
    its first unexcused tick.
+
+## A read past the time limit says so (2026-12-29)
+
+A read is stopped after 30 seconds (`pool::QUERY_LIMIT`), because readers are
+shared between tenants. The caller is told so and how to narrow it: an MCP
+tool answers a result with `isError` and an `error` and `hint` (it was -32603
+"Internal error"), `/api/v1` a 503 `query_timeout`, a dashboard page a 503.
+No partial rows are returned.
