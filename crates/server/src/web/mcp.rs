@@ -3142,7 +3142,10 @@ fn timeout_hint(tool: &str) -> &'static str {
         "search_logs" | "search_telemetry" => {
             "Pass a shorter window, or keep the window and read part of it with after: and before: in q, one part per call. A smaller limit does not help."
         }
-        _ => "Pass a shorter window, or name one route, job or issue where the tool takes one.",
+        _ if definitions().tools.iter().any(|t| t["name"] == tool && t["inputSchema"]["properties"]["window"].is_object()) => {
+            "Pass a shorter window, or name one route or job where the tool takes one."
+        }
+        _ => "This tool has no argument that makes its read smaller. Try once more: what it read is now in memory, so a second call is often quick.",
     }
 }
 

@@ -13,7 +13,9 @@ posting them would take hours. 60% are one ingest path; `usher:23` makes
 
 run: per binary and case, one cold call (day files evicted from the page
 cache, a fresh page-replay) and the median of 3 warm ones (none after a
-call that was stopped at the time limit), with the MiB the cold call read. Exits 1 when the binaries' answers differ.
+call that was stopped at the time limit), with the MiB the cold call read. Exits 1 when the binaries'
+answers differ. A call stopped at the limit has no answer to compare: the
+table marks it, and it is what a before/after run is there to show.
 """
 import concurrent.futures, glob, hashlib, json, os, re, secrets, sqlite3, statistics, subprocess, sys, time
 
@@ -64,13 +66,15 @@ def build(bins, d, n=480000, days=8):
     log = open(f"{d}/server.log", "w")
     # The server's clock is today's; the batch is within its 30 days.
     srv = subprocess.Popen([f"{bins}/railwatch", "serve"], env=env, stdout=log, stderr=log)
-    for _ in range(100):
-        if subprocess.run(["curl", "-sf", f"127.0.0.1:{port}/up"], capture_output=True).returncode == 0:
-            break
-        time.sleep(0.2)
-    subprocess.run([sys.executable, f"{ROOT}/bench/diff/post.py", f"http://127.0.0.1:{port}/ingest", token, f"{d}/batches", f"{d}/acks.json"], check=True)
-    srv.terminate()
-    srv.wait()
+    try:
+        for _ in range(100):
+            if subprocess.run(["curl", "-sf", f"127.0.0.1:{port}/up"], capture_output=True).returncode == 0:
+                break
+            time.sleep(0.2)
+        subprocess.run([sys.executable, f"{ROOT}/bench/diff/post.py", f"http://127.0.0.1:{port}/ingest", token, f"{d}/batches", f"{d}/acks.json"], check=True)
+    finally:
+        srv.terminate()
+        srv.wait()
     files = sorted(glob.glob(f"{d}/telemetry/*/core/*.sqlite3"))
     with concurrent.futures.ProcessPoolExecutor(min(len(files), int(os.environ.get("TAKT_CORES", 8)))) as ex:
         sizes = list(ex.map(inflate, [(f, os.path.basename(f)[:10], n) for f in files]))

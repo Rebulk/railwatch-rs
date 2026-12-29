@@ -122,6 +122,10 @@ async fn exception_telemetry(cx: &Ctx, shown: &Shown) -> Result<Value, Box<Respo
         Ok(v) => Ok(v),
         Err(PageError::NotFound) => Err(Box::new(not_found())),
         Err(PageError::Unprocessable(m)) => Err(Box::new((StatusCode::UNPROCESSABLE_ENTITY, m).into_response())),
+        Err(PageError::Sql(e)) if crate::dashboard::pool::timed_out(&e) => {
+            tracing::warn!("issue page stopped at the query time limit");
+            Err(Box::new((StatusCode::SERVICE_UNAVAILABLE, crate::dashboard::pool::TIMED_OUT).into_response()))
+        }
         Err(PageError::Sql(e)) => Err(Box::new(internal(e))),
     }
 }

@@ -1254,6 +1254,9 @@ mod tests {
             assert!(told["hint"].as_str().unwrap().contains("shorter window"), "{tool}: {told}");
             assert_eq!(told.as_object().unwrap().len(), 2, "{tool}: no rows beside the error");
         }
+        // A tool without a window is not told to shorten it.
+        assert!(super::super::timeout_hint("compare").contains("shorter window"));
+        assert!(super::super::timeout_hint("get_execution").contains("no argument"));
         // The same call within the limit answers.
         f.limit_queries(std::time::Duration::from_secs(30));
         let v = f.tool("query_requests", json!({"window": "7d", "group_by": ["path"], "q": "path:/orders*"}));
