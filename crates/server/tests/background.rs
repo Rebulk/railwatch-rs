@@ -439,7 +439,10 @@ fn quota_alerts_fire_only_for_rules_whose_environment_filter_matches_their_appli
         [env],
     )
     .unwrap();
-    assert_eq!(detectors::quota_check(&c, now).unwrap(), 2);
+    // Not enforced: no alert, and the month is not marked as warned.
+    assert_eq!(detectors::quota_check(&c, false, now).unwrap(), 0);
+    assert_eq!(count(&c, "SELECT COUNT(*) FROM alerts"), 0);
+    assert_eq!(detectors::quota_check(&c, true, now).unwrap(), 2);
     let fired: Vec<i64> = c
         .prepare("SELECT alert_rule_id FROM alerts ORDER BY alert_rule_id")
         .unwrap()

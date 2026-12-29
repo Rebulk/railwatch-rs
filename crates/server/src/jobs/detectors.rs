@@ -513,7 +513,14 @@ pub fn auto_resolve(c: &Connection, now: i64) -> Result<usize, String> {
 /// fires when any environment of its own application matches it
 /// (`rule.matches?` with that environment_id); the payload itself carries
 /// no environment_id.
-pub fn quota_check(c: &Connection, now: i64) -> Result<usize, String> {
+///
+/// Silent unless the server enforces quota: otherwise nothing is ever turned
+/// away and the dashboard shows no quota, so a warning about one (an account
+/// imported from Rails keeps its plan's 250M) would be about nothing.
+pub fn quota_check(c: &Connection, enforced: bool, now: i64) -> Result<usize, String> {
+    if !enforced {
+        return Ok(0);
+    }
     let e = |e: rusqlite::Error| e.to_string();
     let month = format!("{}-01", crate::control::month_of(now * 1_000_000));
     type AccountRow = (i64, String, i64, i64, Option<String>, Option<String>);

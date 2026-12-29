@@ -163,7 +163,7 @@ fn main() {
                     let scan = step["scan"].as_str().unwrap();
                     drop(c);
                     let r = match scan {
-                        "quota_check" => detectors::quota_check(&control.conn(), now),
+                        "quota_check" => detectors::quota_check(&control.conn(), true, now),
                         "auto_resolve_issues" => detectors::auto_resolve(&control.conn(), now),
                         _ => {
                             let s = jobs::SCANS.iter().find(|s| s.name == scan).expect("scan");

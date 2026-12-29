@@ -7,6 +7,9 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- Quota alerts ("reached 80% of its monthly event quota") are sent only when
+  the server enforces the quota. Without `RAILWATCH_ENFORCE_QUOTA=1` nothing
+  is turned away, so there is nothing to warn about.
 - New log lines are kept as long as requests by default, instead of being
   deleted with the queries after 7 days or as soon as the disk budget was
   reached. `RAILWATCH_LOG_RETENTION_DAYS` sets another length, shorter or
