@@ -933,6 +933,65 @@ One day of 480k requests, a 1,036 MiB core file:
   index (mean of 4 alternated runs, ranges overlap), about 1.6 µs a request.
   SQLite's insert alone: parsing and a request's other records are not in it.
 
+## Other slow reads (from main e283253)
+
+On production, once backups had stopped taking the disk (they copied one
+database without end at 240 MB/s), `status:5xx` over 7d still ran into the
+time limit, `security_summary` took 16 s at 24h, `list_jobs` 10.5 s and
+`list_sessions` 5.9 s at 7d.
+
+### What changed
+
+Five partial indexes (docs/DIFFERENCES.md, "Schema" #18):
+
+- `idx_executions_notable`: the request index's columns for only the requests
+  someone looks for. `status:` of 400 and up, `min_ms:` of 1000 and up,
+  `halted:`, `rate_limited:`, `unpermitted:`, `outcome:refused|error` and
+  security_summary's flags read it (`filter_query::NOTABLE`).
+- `idx_executions_status`: security_summary's totals, and a rare 2xx or 3xx.
+- `idx_executions_jobs`, `idx_visits_listing`, `idx_exceptions_browser`: the
+  columns `list_jobs` and `list_sessions` read. Those rows lie among 480k
+  requests a day, so each one fetched was a page read.
+
+### Results
+
+`bench/perf/selective.py`, now with jobs and visits written among the
+requests: written together at the end of a file, as a first version did,
+they shared pages and `list_jobs` showed no difference. On a disk about as
+slow as production's (before that change to the bench):
+
+| case, 7d | before cold | after cold |
+|---|---:|---:|
+| `status:5xx`, search_requests | stopped at 30 s | 4356 ms |
+| `status:404 path:/orders*` | stopped at 30 s | 4347 ms |
+| `min_ms:1000` by route | stopped at 30 s | 4912 ms |
+| `halted:true` | stopped at 30 s | 4782 ms |
+
+On a fast disk, with it:
+
+| case | before cold ms | MiB read | after cold ms | MiB read |
+|---|---:|---:|---:|---:|
+| `status:404 path:/orders*`, 7d | 5125 | 7495 | 462 | 489 |
+| list_jobs, 7d | 830 | 893 | 233 | 172 |
+| list_sessions, 7d | 178 | 73 | 121 | 39 |
+| security_summary without addresses, 7d | 5722 | 8523 | 4369 | 5456 |
+| security_summary with addresses, 7d | 5841 | 8522 | 5910 | 8471 |
+| `status:302` (5,300 a day), 7d | 5261 | 7453 | 5205 | 7460 |
+
+- Not faster: security_summary with addresses (`new_ips` reads every request's
+  address), and a status too common to seek.
+- `idx_executions_status` is the largest and gains the least here, where
+  every day was written live and its pages lie apart. A closed day built by
+  the background pass has them together; that was not measured.
+
+### Cost
+
+One day of 480k requests: notable 2.3 MiB, status 20.9, jobs 0.33, visits
+0.16, browser under 0.01, of a 1.0 GB file. All five build in 10 s with the
+file cold on the slow disk, 2 s on the fast one. Write cost not measured
+on its own; the path index, about the size of the status one, was 1.6 µs of
+CPU a request.
+
 ## Compact agent output (from main 4bcf959)
 
 Security reads were mostly repeats: on rebulk-system, `search_requests
