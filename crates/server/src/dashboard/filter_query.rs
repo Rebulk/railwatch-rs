@@ -886,15 +886,69 @@ pub fn requests(conn: &Connection, p: &Parsed, from: i64, to: i64) -> rusqlite::
     request_detail(&mut c, "executions", p);
     // session: is a seek on the session index, whatever else the query
     // has. Otherwise the request keys read their fields from the request
-    // index; a route or text filter has picked its own plan (named_like),
-    // and without request keys a column filter (user:, deploy:) keeps the
+    // index; a route or text filter has picked its own plan (named_like).
+    // A user: or tenant: with few requests is a seek on its own index
+    // (`seek`); otherwise, without request keys, a column filter keeps the
     // planner's index.
     if p.field("session").is_some() && !c.none {
         c.from = session_index(conn)?;
-    } else if c.from.is_none() && has_request_keys(p) {
-        c.from = request_index(conn)?;
+    } else if c.from.is_none() && !c.none {
+        c.from = match seek(conn, p, (lo, hi))? {
+            Some(from) => Some(from),
+            None if has_request_keys(p) => request_index(conn)?,
+            None => None,
+        };
     }
     Ok(c)
+}
+
+/// The most requests `seek` reads one by one: past it the request index is
+/// read whole.
+pub const SEEK_MAX: i64 = 20_000;
+/// How many entries of the request index cost what one seek does: about nine
+/// of them share a page, and a seek also parses the row's `detail`.
+const SEEK_COST: i64 = 16;
+
+/// `"executions" INDEXED BY` the index that leads with the user or the
+/// tenant, when `user:` or `tenant:` names few of the window's requests.
+///
+/// The request index leads with occurred_at, so a scan of it reads every
+/// request of the window however few match: at 480k requests a day, one
+/// user over 7 days read 3.3M entries to return a handful and ran past the
+/// time limit (docs/PERF.md, "One user over a long window"). A seek reads
+/// the matches alone, but each from its own page: for a user who made much
+/// of the traffic the scan is cheaper. So the matches are counted on the
+/// index (up to SEEK_MAX), then whether the window holds SEEK_COST times as
+/// many requests; both counts stop as soon as they know.
+fn seek(conn: &Connection, p: &Parsed, (lo, hi): (i64, i64)) -> rusqlite::Result<Option<String>> {
+    let mut best: Option<(i64, &str)> = None;
+    for (key, col, index) in [("user", "user_ref", "idx_executions_people"), ("tenant", "app_tenant", "idx_executions_kind_tenant_cursor")] {
+        let Some(v) = p.field(key) else { continue };
+        let mut c = window_requests(lo, hi);
+        c.any_of("executions", col, v);
+        let n = count_up_to(conn, index, &c, SEEK_MAX + 1)?;
+        if n <= SEEK_MAX && best.is_none_or(|(b, _)| n < b) {
+            best = Some((n, index));
+        }
+    }
+    let Some((n, index)) = best else { return Ok(None) };
+    let enough = n * SEEK_COST;
+    if count_up_to(conn, "index_executions_on_kind_and_occurred_at", &window_requests(lo, hi), enough)? < enough {
+        return Ok(None);
+    }
+    Ok(Some(format!("\"executions\" INDEXED BY {index}")))
+}
+
+fn window_requests(lo: i64, hi: i64) -> Cond {
+    let mut c = Cond::new();
+    c.and("\"executions\".\"kind\" = 'request' AND \"executions\".\"occurred_at\" BETWEEN ? AND ?", vec![s(&qt(lo)), s(&qt(hi))]);
+    c
+}
+
+/// How many executions match `c`, counted on `index` and no further than `max`.
+fn count_up_to(conn: &Connection, index: &str, c: &Cond, max: i64) -> rusqlite::Result<i64> {
+    let sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM \"executions\" INDEXED BY {index} WHERE {} LIMIT {max})", c.sql());
+    db::count(conn, &sql, rusqlite::params_from_iter(c.binds.iter()))
 }
 
 /// `"executions" INDEXED BY idx_executions_requests` where the reader can

@@ -1225,6 +1225,44 @@ mod tests {
         json!({"ip": ip, "path": path, "user_agent": ua, "headers": {"Referer": "https://evil.example/", "Origin": "https://evil.example", "X-Forwarded-For": format!("{ip}, 10.0.0.1"), "Cf-Ipcountry": "NL"}})
     }
 
+    /// A read stopped at the time limit says so and how to narrow it, as a
+    /// tool result marked `isError`: it was -32603 "Internal error", which
+    /// reads as a bug and leaves nothing to try.
+    #[test]
+    fn a_read_past_the_time_limit_says_so() {
+        let mut f = seeded("time-limit");
+        f.grant_security();
+        let c = f.tenant();
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..5_000 {
+            req_at(&c, &format!("r{i}"), NOW - i * 1_000_000, "GET", "/orders", 200, Some("alice"), d("10.1.0.1", "/orders", "ua"));
+        }
+        c.execute_batch("COMMIT").unwrap();
+        drop(c);
+        f.limit_queries(std::time::Duration::ZERO);
+        for (tool, args) in [
+            ("query_requests", json!({"window": "7d", "group_by": ["path"], "q": "path:/orders*"})),
+            ("search_requests", json!({"window": "7d", "q": "path:/orders*"})),
+            ("ip_activity", json!({"window": "7d", "ip": "10.1.0.1"})),
+            ("security_summary", json!({"window": "7d"})),
+        ] {
+            let v = f.rpc("", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}));
+            assert_eq!(v["error"], Value::Null, "{tool}: {v}");
+            assert_eq!(v["result"]["isError"], json!(true), "{tool}: {v}");
+            let told: Value = serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(told["error"].as_str().unwrap().contains("30-second limit"), "{tool}: {told}");
+            assert!(told["hint"].as_str().unwrap().contains("shorter window"), "{tool}: {told}");
+            assert_eq!(told.as_object().unwrap().len(), 2, "{tool}: no rows beside the error");
+        }
+        // A tool without a window is not told to shorten it.
+        assert!(super::super::timeout_hint("compare").contains("shorter window"));
+        assert!(super::super::timeout_hint("get_execution").contains("no argument"));
+        // The same call within the limit answers.
+        f.limit_queries(std::time::Duration::from_secs(30));
+        let v = f.tool("query_requests", json!({"window": "7d", "group_by": ["path"], "q": "path:/orders*"}));
+        assert_eq!(v["matched"], json!(5_000));
+    }
+
     /// The planted attacks, all in the last 24 hours (and a quiet previous day):
     /// - scanner 198.51.100.7 (curl): 30 404s over 30 probe-ish paths, and
     ///   `/.env` answered 200 once;
