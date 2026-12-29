@@ -541,7 +541,7 @@ the server loses power during a transfer.
 
 Every 5 minutes the control DB is snapshotted (SQLite online backup, zstd)
 and uploaded if it changed; each environment's meta file (rollups,
-receipts, people) at most hourly, when it changed; each day file is
+receipts, people) and each single-file environment at most hourly, when it changed; each day file is
 uploaded once, after it closes (two days old). `sudo -u railwatch
 railwatch backup` runs a pass now. Details and the restore proof:
 docs/STORAGE.md, "Backups".

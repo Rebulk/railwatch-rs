@@ -7,14 +7,15 @@
 //! tenants/<slug>/meta.sqlite3.zst       each per-day tenant's meta, every pass
 //! tenants/<slug>/core/<day>.sqlite3.zst a closed day file, uploaded once
 //! tenants/<slug>/detail/<day>.sqlite3.zst
-//! tenants/<slug>.sqlite3.zst            a single-file (Rails layout) tenant, every pass
+//! tenants/<slug>.sqlite3.zst            a single-file (Rails layout) tenant, hourly
 //! ```
 //!
 //! A meta, control or single-file snapshot is skipped when the database has
 //! had no commit since the last upload (`unchanged`, by `PRAGMA
 //! data_version`): an idle environment's meta was re-uploaded every pass.
-//! A changed meta file is uploaded at most every META_INTERVAL (`deferred`
-//! until then); the control DB every pass it changes.
+//! A changed meta or single-file database is uploaded at most every
+//! META_INTERVAL (`deferred` until then); the control DB every pass it
+//! changes.
 //!
 //! Snapshots use the SQLite online backup API into a temporary file, so a
 //! snapshot is a consistent database even while ingest writes; it is then
@@ -57,20 +58,81 @@ pub struct Pass {
 
 const ZSTD_LEVEL: i32 = 3;
 
+/// Pages one step of a snapshot copies (8 MiB).
+const STEP_PAGES: i32 = 2048;
+/// How many steps apart the copy's own pages leave the page cache (256 MiB).
+const FORGET_STEPS: u32 = 32;
+
 /// A consistent copy of `src` at `dst` through the online backup API.
+///
+/// The source's read transaction is held for the whole copy. Without it
+/// each step reads the database as it is by then, and SQLite starts the copy
+/// again from the first page whenever another connection has committed in
+/// between: a 4 GB tenant written every second never finished, no pass did
+/// after it, and the disk was read and written at 240 MB/s for as long as
+/// the server ran. In WAL mode a reader never blocks the writer; the WAL
+/// grows while the copy runs, and is reused after it.
+///
+/// It rests after each step for as long as the step took, so ingest and
+/// dashboard reads keep at least half of the disk.
 pub fn snapshot(src: &Path, dst: &Path) -> rusqlite::Result<()> {
+    copy(src, dst, STEP_PAGES, |steps, took| {
+        if steps.is_multiple_of(FORGET_STEPS) {
+            forget_pages(dst);
+        }
+        std::thread::sleep(took);
+    })
+}
+
+/// `snapshot`, `after_step` called between steps with how many there have
+/// been and how long the last one took.
+fn copy(src: &Path, dst: &Path, step_pages: i32, mut after_step: impl FnMut(u32, std::time::Duration)) -> rusqlite::Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
     let from = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     from.busy_timeout(std::time::Duration::from_secs(10))?;
     let _ = std::fs::remove_file(dst);
     let mut to = Connection::open(dst)?;
+    // A scratch file, made again after a crash: no journal, no fsync.
+    to.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?;
+    // The read starts the transaction's snapshot; BEGIN alone does not.
+    from.execute_batch("BEGIN")?;
+    from.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
     {
-        let b = rusqlite::backup::Backup::new(&from, &mut to)?;
-        // Big steps: a step holds the source's read lock only briefly in WAL.
-        b.run_to_completion(4096, std::time::Duration::from_millis(0), None)?;
+        let b = Backup::new(&from, &mut to)?;
+        let mut steps = 0u32;
+        loop {
+            let started = std::time::Instant::now();
+            match b.step(step_pages)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                // Busy or Locked: another process holds a rollback-journal
+                // database.
+                _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+            steps += 1;
+            after_step(steps, started.elapsed());
+        }
     }
+    from.execute_batch("COMMIT")?;
     // A backup copies the WAL-mode header; keep the copy self-contained.
     to.execute_batch("PRAGMA journal_mode = DELETE;")?;
     Ok(())
+}
+
+/// Writes `path`'s pages out and drops them from the page cache: a snapshot
+/// is read once more, and would otherwise push out the pages dashboards read.
+fn forget_pages(path: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(f) = std::fs::File::open(path) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `f` is open for the length of both calls, which take no pointers.
+        unsafe {
+            libc::fdatasync(f.as_raw_fd());
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
 fn compress_file(path: &Path) -> std::io::Result<impl Read + Send + 'static> {
@@ -147,6 +209,8 @@ struct Watch {
 /// 557 MB, so a 5-minute pass re-uploaded ~116 MB compressed each time.
 /// A restore already loses the open day files (the last two days of raw
 /// rows, see the module comment), so meta older than this costs little.
+/// A single-file tenant waits as long: it holds every row it ever kept, and
+/// a 4 GB one copied and uploaded every pass was most of the disk's work.
 pub const META_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// META_INTERVAL, unless RAILWATCH_BACKUP_META_INTERVAL_SECONDS overrides
@@ -269,7 +333,7 @@ pub fn run_pass(s3: &S3, data_dir: &Path, tenants_dir: &Path, now_micros: i64, l
         } else if let Some(slug) = name.strip_suffix(".sqlite3")
             && path.is_file()
         {
-            upload_if_changed(s3, &path, &format!("tenants/{slug}.sqlite3.zst"), &scratch, &mut pass, last, std::time::Duration::ZERO)?;
+            upload_if_changed(s3, &path, &format!("tenants/{slug}.sqlite3.zst"), &scratch, &mut pass, last, meta_interval())?;
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -430,6 +494,39 @@ mod tests {
         // case a size+mtime stamp could miss.
         writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); UPDATE t SET x = 1;").unwrap();
         assert_ne!(data_version(&watch), Some(second), "a commit after a checkpoint moves it too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot of a database that another connection commits to between
+    /// every two steps takes no more steps than its pages need, and is the
+    /// database as it was when the copy began. Each such commit used to
+    /// start the copy again, so a busy tenant's never finished.
+    #[test]
+    fn a_snapshot_does_not_start_again_when_the_database_is_written() {
+        let dir = std::env::temp_dir().join(format!("rw-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("t.sqlite3"), dir.join("copy.sqlite3"));
+        let w = Connection::open(&src).unwrap();
+        w.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE a (n INTEGER); INSERT INTO a VALUES (0); CREATE TABLE pad (x BLOB);
+             WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 200) INSERT INTO pad SELECT randomblob(4000) FROM i;",
+        )
+        .unwrap();
+        let pages: u32 = w.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        assert!(pages > 200);
+        let mut commits = 0;
+        copy(&src, &dst, 10, |steps, _| {
+            assert!(steps <= pages / 10 + 1, "the copy started again: {steps} steps of 10 for {pages} pages");
+            w.execute("UPDATE a SET n = n + 1", []).unwrap();
+            commits += 1;
+        })
+        .unwrap();
+        assert!(commits > 10, "written throughout: {commits}");
+        let c = Connection::open(&dst).unwrap();
+        let (n, pad): (i64, i64) = c.query_row("SELECT (SELECT n FROM a), (SELECT COUNT(*) FROM pad)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, pad), (0, 200), "as it was when the copy began");
+        assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(w.query_row("SELECT n FROM a", [], |r| r.get::<_, i64>(0)).unwrap(), commits, "every write went in");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

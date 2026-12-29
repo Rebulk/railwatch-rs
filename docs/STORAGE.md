@@ -171,8 +171,10 @@ Off unless `RAILWATCH_BACKUP_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID` and
 `_SECRET_ACCESS_KEY` are all set (`_REGION` default us-east-1, `_PREFIX`,
 `RAILWATCH_BACKUP_INTERVAL_SECONDS` default 300). Laravel's S3-compatible disk signs path-style requests
 using SigV4. Each pass snapshots changed control, meta and single-file
-tenant databases with the SQLite online backup API. Meta snapshots run at
-most hourly. Each closed day file (2+ days old) uploads once, unless it
+tenant databases with the SQLite online backup API. Meta and
+single-file snapshots run at most hourly. A snapshot holds one read
+transaction, so writes during the copy do not restart it, and rests for as
+long as it works. Each closed day file (2+ days old) uploads once, unless it
 already appears in the listing. A core day re-uploads as `<day>.ex` after
 its exemplar copy.
 

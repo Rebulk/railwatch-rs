@@ -21,6 +21,11 @@ tag is a release candidate (marked pre-release, not "latest", so
 - `railwatch token list`, `create` and `revoke`: tokens for programs, made on
   the server without a dashboard sign-in. A change needs a reason, which the
   audit trail keeps.
+- Backups finish on a database that is written to all the time. SQLite
+  started the copy again after every write from ingest, so a large, busy
+  environment kept the disk busy without end and no later environment was
+  backed up. Check with `railwatch doctor`. A single-file environment is now
+  uploaded at most hourly, as meta files are.
 - One user's or tenant's requests over 7 or 30 days are found directly
   instead of by reading every request in the window, which on a busy app ran
   into the 30-second limit (`query_requests`, `search_requests`, the API and
