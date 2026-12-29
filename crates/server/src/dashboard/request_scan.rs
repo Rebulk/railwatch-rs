@@ -1248,6 +1248,37 @@ mod per_day_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One route's newest requests are a seek on its group in every day
+    /// file, newest first without a sort, not a walk through every request.
+    #[test]
+    fn a_routes_requests_are_a_seek_in_every_day() {
+        let dir = std::env::temp_dir().join(format!("rw-group-{}", crate::control::base58(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = crate::tenants::open_tenant(&dir.join("t.sqlite3")).unwrap();
+        varied_requests(&t, &["2026-10-13", "2026-10-14", "2026-10-15"]);
+        drop(t);
+        crate::storage::export::split(&dir.join("t.sqlite3"), &dir.join("t")).unwrap();
+        let (days, _) = crate::storage::reader::open(&dir.join("t")).unwrap();
+        let sql = format!(
+            "SELECT \"executions\".* FROM {} WHERE \"executions\".\"kind\" = 'request' AND \"executions\".\"group_hash\" = ?1 \
+             AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 200",
+            filter_query::BY_GROUP
+        );
+        let binds = ["g1", "2026-10-13 00:00:00", "2026-10-15 23:59:59"];
+        assert_eq!(db::query(&days, &sql, binds).unwrap().len(), 40);
+        let plan: Vec<String> = days
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::storage::reader::rewrite_index_hints(&sql)))
+            .unwrap()
+            .query_map(binds, |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let seeks = plan.iter().filter(|l| l.contains("on_group_hash_and_occurred_at (group_hash=? AND occurred_at>? AND occurred_at<?)")).count();
+        assert_eq!(seeks, 3, "{plan:#?}");
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Requests with every field the request index holds, in all their
     /// shapes (missing, null, false, empty, named, unnamed, nested).
     fn varied_requests(t: &Connection, days: &[&str]) {

@@ -33,7 +33,7 @@ use super::mcp::{Env, Token, present, ruby_to_i, to_s, with_tenant};
 use super::proxy_auth::Claims;
 use crate::dashboard::cursor_page::{self, Order};
 use crate::dashboard::db::{self, jf, js, jt, qt};
-use crate::dashboard::filter_query::{self, Resource};
+use crate::dashboard::filter_query::{self, BY_GROUP, Resource};
 use crate::dashboard::window::{self, Window};
 use crate::dashboard::{aggregations, models, pages, pool, rb};
 use crate::grouping::issue as issue_model;
@@ -994,22 +994,17 @@ impl Api<'_> {
         let (name, total, rows, summary) = self.telemetry(e, |conn| {
             let cond = "\"executions\".\"kind\" = ?1 AND \"executions\".\"group_hash\" = ?2 AND \"executions\".\"occurred_at\" BETWEEN ?3 AND ?4";
             let b = params!["request", group_hash, qt(from), qt(to)];
-            let first = db::query_one(
-                conn,
-                &format!("SELECT \"executions\".* FROM \"executions\" WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 1"),
-                b,
-            )?;
+            let first =
+                db::query_one(conn, &format!("SELECT \"executions\".* FROM {BY_GROUP} WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC LIMIT 1"), b)?;
             let name = match first.as_ref().and_then(|r| r.s("name")) {
                 Some(n) => Value::String(n.to_string()),
                 None => pages::rollup_name(conn, "request", &group_hash)?,
             };
-            let total = db::count(conn, &format!("SELECT COUNT(*) FROM \"executions\" WHERE {cond}"), b)?;
+            let total = db::count(conn, &format!("SELECT COUNT(*) FROM {BY_GROUP} WHERE {cond}"), b)?;
             let offset = (page - 1).saturating_mul(per_page);
             let rows = db::query(
                 conn,
-                &format!(
-                    "SELECT \"executions\".* FROM \"executions\" WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC LIMIT {per_page} OFFSET {offset}"
-                ),
+                &format!("SELECT \"executions\".* FROM {BY_GROUP} WHERE {cond} ORDER BY \"executions\".\"occurred_at\" DESC LIMIT {per_page} OFFSET {offset}"),
                 b,
             )?;
             let summary = aggregations::summary_with_delta(conn, "request", (from, to), w.previous().range(), Some(&group_hash))?;

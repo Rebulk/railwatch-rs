@@ -917,6 +917,12 @@ pub fn requests(conn: &Connection, p: &Parsed, from: i64, to: i64) -> rusqlite::
     Ok(c)
 }
 
+/// `executions` for a read of one route's or job's rows (`group_hash = ?`).
+/// Left to itself SQLite walks the index by time to save the sort, through
+/// every request of the window until it has met enough of the group's: a
+/// rare route over 7 days read them all.
+pub const BY_GROUP: &str = "\"executions\" INDEXED BY index_executions_on_group_hash_and_occurred_at";
+
 /// The most requests `seek` reads one by one: past it the request index is
 /// read whole.
 pub const SEEK_MAX: i64 = 20_000;

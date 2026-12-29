@@ -380,10 +380,14 @@ fn p95_ms(conn: &Connection, kind: &str, tenant: Option<&str>, from: i64, to: i6
         return Ok(0.0);
     }
     let offset = (count as f64 * 0.05).floor() as i64;
+    // The tenant index holds the duration; the planner's choice does not
+    // (idx_executions_kind_tenant_cursor), and fetched every row of the
+    // busiest tenants from its own page.
+    let table = if tenant.is_some() { "\"executions\" INDEXED BY idx_executions_tenant_summary" } else { "\"executions\"" };
     let r = db::query_one(
         conn,
         &format!(
-            "SELECT \"executions\".\"duration\" FROM \"executions\" WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 \
+            "SELECT \"executions\".\"duration\" FROM {table} WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 \
              AND \"executions\".\"app_tenant\" {} ORDER BY \"executions\".\"duration\" DESC LIMIT 1 OFFSET {offset}",
             if tenant.is_some() { "= ?4" } else { "IS NULL" }
         ),
