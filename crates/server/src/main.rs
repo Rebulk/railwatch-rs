@@ -1507,7 +1507,7 @@ fn doctor_backups(cfg: &Config) -> bool {
             reach.as_ref().map_or_else(|e| e.clone(), |k| format!("reachable, {} control snapshot(s)", k.len()))
         ),
     );
-    let last = std::fs::read_to_string(railwatch_server::storage::backup::last_ok_path(&cfg.data_dir)).ok().and_then(|s| s.trim().parse::<i64>().ok());
+    let last = railwatch_server::storage::backup::last_ok(&cfg.data_dir);
     let now = railwatch_server::time::now_micros() / 1_000_000;
     let limit = (3 * b.interval_secs as i64).max(900);
     ok &= match last {
@@ -1607,14 +1607,29 @@ fn serve() -> ExitCode {
             }
         };
         let jobs = railwatch_server::jobs::start_with(control.clone(), cfg.tenants_dir(), cfg.tiers, Some(Box::new(release.clone())));
-        if let Some(b) = cfg.backup.clone() {
+        let backup_watch = cfg.backup.clone().map(|b| {
             tracing::info!(endpoint = %b.s3.endpoint, bucket = %b.s3.bucket, every = b.interval_secs, "backups on");
             let c = control.clone();
             let retire = move |p: &railwatch_server::storage::backup::Pass| retire_bucket_slugs(&c, p);
-            railwatch_server::storage::backup::spawn(b, cfg.data_dir.clone(), cfg.tenants_dir(), Box::new(retire));
-        }
+            let last_error = railwatch_server::storage::backup::LastError::default();
+            let watch = railwatch_server::jobs::backup_watch::BackupWatch::new(
+                cfg.data_dir.clone(),
+                b.interval_secs,
+                cfg.operator_account.clone(),
+                last_error.clone(),
+                railwatch_server::time::now_micros() / 1_000_000,
+            );
+            match watch.unheard(&control.conn()) {
+                Ok(None) => {}
+                Ok(Some(why)) => tracing::warn!(why, "nobody will be told if backups stop"),
+                Err(e) => tracing::error!(error = %e, "could not read who to tell if backups stop"),
+            }
+            railwatch_server::storage::backup::spawn(b, cfg.data_dir.clone(), cfg.tenants_dir(), last_error, Box::new(retire));
+            watch
+        });
         let (stop_jobs, jobs_stopped) = tokio::sync::watch::channel(false);
-        let scheduler = tokio::spawn(railwatch_server::jobs::scheduler(control.clone(), jobs.background.clone(), cfg.tenants_dir(), jobs_stopped.clone()));
+        let scheduler =
+            tokio::spawn(railwatch_server::jobs::scheduler(control.clone(), jobs.background.clone(), cfg.tenants_dir(), backup_watch, jobs_stopped.clone()));
         // The security watcher (docs/security-watcher.md): its own task, off
         // unless security_watcher_file names a policy.
         let security_watcher = cfg.security_watcher.as_ref().map(|(_, policy)| {

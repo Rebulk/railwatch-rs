@@ -244,6 +244,7 @@ refused). `railwatch doctor` prints every setting and where it came from.
 | `BACKUP_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | off | all four turn backups on |
 | `BACKUP_S3_REGION`, `_PREFIX` | `us-east-1`, none | |
 | `BACKUP_INTERVAL_SECONDS` | 300 | |
+| `OPERATOR_ACCOUNT` | the only account with members | slug of the account told when backups stop ([below](#backups)) |
 | `DETAIL_RETENTION_DAYS` | 7 | queries, spans, cache and view events |
 | `LOG_RETENTION_DAYS` | as requests | log lines, 1 to 168 days |
 | `CORE_RETENTION_DAYS_MAX` | 90 | cap on an environment's retention |
@@ -557,6 +558,15 @@ receipts, people) and each single-file environment at most hourly, when it chang
 uploaded once, after it closes (two days old). `sudo -u railwatch
 railwatch backup` runs a pass now. Details and the restore proof:
 docs/STORAGE.md, "Backups".
+
+When no pass has succeeded for an hour, Railwatch sends one alert ("Backups
+stopped", with why the last try failed), again each day it lasts, and one
+when a backup succeeds again. It needs no alert rule: it goes to every
+enabled integration the account's alert rules use, or, once you add a rule
+for `backups_stopped`, only to that rule's. On a server with several
+accounts set `RAILWATCH_OPERATOR_ACCOUNT` to the slug of yours; the others
+are never told, whatever rules they have. The log says at startup if nobody
+would be.
 
 Restore onto a new server: install with `--no-tls` (or anything), `sudo
 systemctl stop railwatch railwatch.socket`, empty `/var/lib/railwatch`, run

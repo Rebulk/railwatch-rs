@@ -530,6 +530,14 @@ brief's suggestion). The fixed 60 s default came from the research
 measurement instead; a low-traffic environment with no health records would
 need a longer `RAILWATCH_SILENCE_SECONDS`.
 
+## Deliberate addition: an alert when backups stop
+
+No Rails counterpart (`jobs/backup_watch.rs`; [SELF-HOST.md](SELF-HOST.md),
+"Backups"). Two events, **`backups_stopped`** and **`backups_recovered`**,
+for the operator's account only (`RAILWATCH_OPERATOR_ACCOUNT`). They are read
+from the time of the last successful pass, so a hung pass counts, and they go
+out without a rule.
+
 ## Deliberate addition: uptime monitors and status pages
 
 No Rails counterpart ([uptime.md](uptime.md)). The server requests each

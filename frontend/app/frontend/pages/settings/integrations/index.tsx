@@ -113,6 +113,9 @@ const eventLabel: Record<string, string> = {
   // railwatch-rs: the security watcher.
   security_incident: "Security incident opened, escalated or closed",
   security_digest: "Daily security digest",
+  // railwatch-rs: the server's own backups, for its operator's account.
+  backups_stopped: "Server backups stopped",
+  backups_recovered: "Server backups running again",
 }
 
 // "production · anomaly · >= high · /timeout/", or nothing when the rule

@@ -79,6 +79,9 @@ pub struct Config {
     /// `max_data_bytes` and `min_free_bytes` (storage::budget); off (0) by
     /// default.
     pub budget: crate::storage::budget::Budget,
+    /// Slug of the account told when the server's backups stop
+    /// (jobs::backup_watch); None = the only account with members.
+    pub operator_account: Option<String>,
     /// S3-compatible backups (storage::backup); None = off (the default).
     pub backup: Option<crate::storage::backup::Settings>,
     /// `alert_delivery = "off"`: alerts still fire and are recorded, but
@@ -365,6 +368,7 @@ impl Config {
             num(get("max_read_connections", &["RAILWATCH_MAX_READ_CONNECTIONS"]), "max_read_connections", crate::dashboard::pool::MAX_OPEN as u64)?.max(1)
                 as usize;
         let enforce_quota = get("enforce_quota", &["RAILWATCH_ENFORCE_QUOTA"]).is_some_and(|v| truthy(&v));
+        let operator_account = get("operator_account", &["RAILWATCH_OPERATOR_ACCOUNT"]).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let d = crate::storage::retention::Tiers::default();
         let log_days = num(get("log_retention_days", &["RAILWATCH_LOG_RETENTION_DAYS"]), "log_retention_days", d.log_days as u64)?;
         if log_days > crate::storage::retention::MAX_LOG_DAYS as u64 {
@@ -514,6 +518,7 @@ impl Config {
             enforce_quota,
             tiers,
             budget,
+            operator_account,
             backup,
             alert_delivery,
             tls,
@@ -665,6 +670,7 @@ impl Config {
             ("exemplars_per_hour".into(), self.tiers.exemplars_per_hour.to_string(), src("exemplars_per_hour")),
             ("max_data_bytes".into(), describe_bytes(self.budget.max_data_bytes), src("max_data_bytes")),
             ("min_free_bytes".into(), describe_bytes(self.budget.min_free_bytes), src("min_free_bytes")),
+            ("operator_account".into(), self.operator_account.clone().unwrap_or_else(|| "(the only account with members)".into()), src("operator_account")),
             (
                 "backup".into(),
                 match &self.backup {

@@ -13,6 +13,7 @@ use laravel::queue::{Queueable, job};
 use laravel::task::{self, Ticks};
 use tokio::sync::watch;
 
+use super::backup_watch::BackupWatch;
 use super::{SCANS, TenantWork, detectors, environments, schedule, try_scan_targets, uptime, watchdog, weekly_digest};
 use crate::alerts::{self, OutboxHealth};
 use crate::control::Control;
@@ -57,10 +58,11 @@ struct Worker {
     silence: i64,
     deadman: Option<(String, reqwest::Client)>,
     last_ping: AtomicI64,
+    backups: Option<Arc<BackupWatch>>,
 }
 
 impl Worker {
-    async fn attach(control: Arc<Control>, bg: Background, tenants_dir: PathBuf) -> Arc<Self> {
+    async fn attach(control: Arc<Control>, bg: Background, tenants_dir: PathBuf, backups: Option<Arc<BackupWatch>>) -> Arc<Self> {
         let deadman = std::env::var("RAILWATCH_DEADMAN_URL")
             .ok()
             .filter(|u| !u.is_empty())
@@ -74,6 +76,7 @@ impl Worker {
             silence: watchdog::silence_secs(),
             deadman,
             last_ping: AtomicI64::new(0),
+            backups,
         });
         let active = worker.control.application().resolve::<Active>().await;
         *active.worker.lock().unwrap() = Arc::downgrade(&worker);
@@ -118,6 +121,15 @@ impl Worker {
         if let Err(e) = http.get(target).send().await {
             tracing::warn!(error = %deadman_error(e), "dead-man ping failed");
         }
+        Ok(())
+    }
+}
+
+impl Worker {
+    async fn backup_watch(&self) -> laravel::Result<()> {
+        let Some(watch) = self.backups.clone() else { return Ok(()) };
+        let control = self.control.clone();
+        task::spawn_blocking(move || watch.check(&control.conn(), now_secs())).await.map_err(failed)?.map_err(failed)?;
         Ok(())
     }
 }
@@ -237,6 +249,7 @@ enum Action {
     Alerts,
     Digest,
     Watchdog,
+    Backups,
     Probes,
 }
 
@@ -260,6 +273,7 @@ fn recurring() -> impl Iterator<Item = Recurring> {
         every("uptime_probes", uptime::TICK.as_secs(), true, Probes),
         every("reconcile_alert_deliveries", 5, true, Alerts),
         every("watchdog", 10, true, Watchdog),
+        every("backup_watch", 60, false, Backups),
         // An install that's regularly offline at 03:00 still needs a prune.
         Recurring { calendar: Some("every day at 3am"), ..every("prune_telemetry", 86_400, true, Maintain(Prune)) },
         Recurring { calendar: Some("every day at 4am"), ..every("auto_resolve_issues", 86_400, false, Maintain(AutoResolve)) },
@@ -278,6 +292,7 @@ pub fn ticks(ticks: &mut Ticks, _: &laravel::config::Config) {
                     Action::Alerts => DeliverAlerts.dispatch_sync().await,
                     Action::Digest => WeeklyDigest.dispatch_sync().await,
                     Action::Watchdog => active.get()?.watchdog().await,
+                    Action::Backups => active.get()?.backup_watch().await,
                     Action::Probes => {
                         let worker = active.get()?;
                         worker.probes.lock().await.run(&worker.control).await
@@ -330,8 +345,8 @@ impl Recurring {
 /// Runs inside the existing server process, with the same cancellation
 /// signal as the listener. Waits for running passes before releasing the
 /// last tenant work sender and allowing the rollup thread to drain.
-pub async fn scheduler(control: Arc<Control>, bg: Background, tenants_dir: PathBuf, shutdown: watch::Receiver<bool>) {
-    let worker = Worker::attach(control, bg, tenants_dir).await;
+pub async fn scheduler(control: Arc<Control>, bg: Background, tenants_dir: PathBuf, backups: Option<Arc<BackupWatch>>, shutdown: watch::Receiver<bool>) {
+    let worker = Worker::attach(control, bg, tenants_dir, backups).await;
     let mut timers = tokio::task::JoinSet::new();
     for entry in recurring() {
         timers.spawn(entry.drive(worker.clone(), shutdown.clone()));
@@ -364,8 +379,36 @@ mod tests {
     async fn attach(control: &Arc<Control>) -> (Arc<Worker>, mpsc::Receiver<TenantWork>) {
         let (work, receiver) = mpsc::channel();
         let bg = Background { work, heartbeats: Default::default() };
-        let worker = Worker::attach(control.clone(), bg, PathBuf::new()).await;
+        let worker = Worker::attach(control.clone(), bg, PathBuf::new(), None).await;
         (worker, receiver)
+    }
+
+    #[tokio::test]
+    async fn the_backup_tick_makes_the_alert() {
+        let dir = std::env::temp_dir().join(format!("rw-backup-tick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(crate::storage::backup::last_ok_path(&dir), format!("{}\n", now_secs() - 4_000)).unwrap();
+        let c = control();
+        let env = c.create("shop", &"0".repeat(64), 30).unwrap().id;
+        c.with(|x| {
+            x.execute_batch(&format!(
+                "INSERT INTO integrations (id, account_id, created_at, enabled, kind, name, settings, updated_at)
+                   SELECT 1, ap.account_id, 't', 1, 'webhook', 'x', '{{}}', 't' FROM environments e JOIN applications ap ON ap.id = e.application_id WHERE e.id = {env};
+                 INSERT INTO alert_rules (application_id, created_at, event, filters, integration_id, updated_at)
+                   SELECT application_id, 't', 'new_issue', '{{}}', 1, 't' FROM environments WHERE id = {env};"
+            ))
+        })
+        .unwrap();
+        let slug: String = c.with(|x| x.query_row("SELECT slug FROM accounts", [], |r| r.get(0))).unwrap();
+        let watch = BackupWatch::new(dir.clone(), 300, Some(slug), Default::default(), now_secs() - 1_000);
+        let (work, _receiver) = mpsc::channel();
+        let _worker = Worker::attach(c.clone(), Background { work, heartbeats: Default::default() }, PathBuf::new(), Some(watch)).await;
+        for _ in 0..2 {
+            c.application().tick("backup_watch").await.unwrap();
+        }
+        let events: Vec<String> = c.with(|x| x.prepare("SELECT event FROM alerts")?.query_map([], |r| r.get(0))?.collect()).unwrap();
+        assert_eq!(events, ["backups_stopped"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

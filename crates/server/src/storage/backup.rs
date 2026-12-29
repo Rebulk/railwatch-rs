@@ -455,6 +455,15 @@ pub fn last_ok_path(data_dir: &Path) -> PathBuf {
     data_dir.join("backup-last-ok")
 }
 
+/// When the last pass succeeded (unix time); None if none has.
+pub fn last_ok(data_dir: &Path) -> Option<i64> {
+    std::fs::read_to_string(last_ok_path(data_dir)).ok()?.trim().parse().ok()
+}
+
+/// Why the backup thread's last pass failed; None once one succeeds. Read by
+/// jobs::backup_watch.
+pub type LastError = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 pub fn record_ok(data_dir: &Path) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = std::fs::write(last_ok_path(data_dir), format!("{now}\n"));
@@ -463,7 +472,13 @@ pub fn record_ok(data_dir: &Path) {
 /// The backup thread: one pass every `interval_secs`, errors logged.
 /// `after_pass` runs after each successful pass (serve retires
 /// `Pass::bucket_slugs` no environment owns).
-pub fn spawn(settings: Settings, data_dir: PathBuf, tenants_dir: PathBuf, after_pass: Box<dyn Fn(&Pass) + Send>) -> std::thread::JoinHandle<()> {
+pub fn spawn(
+    settings: Settings,
+    data_dir: PathBuf,
+    tenants_dir: PathBuf,
+    last_error: LastError,
+    after_pass: Box<dyn Fn(&Pass) + Send>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("backup".into())
         .spawn(move || {
@@ -473,6 +488,7 @@ pub fn spawn(settings: Settings, data_dir: PathBuf, tenants_dir: PathBuf, after_
                 match run_pass(&settings.s3, &data_dir, &tenants_dir, crate::time::now_micros(), &mut last) {
                     Ok(p) => {
                         record_ok(&data_dir);
+                        *last_error.lock().unwrap() = None;
                         after_pass(&p);
                         tracing::info!(
                             snapshots = p.snapshots,
@@ -486,7 +502,10 @@ pub fn spawn(settings: Settings, data_dir: PathBuf, tenants_dir: PathBuf, after_
                             "backup pass"
                         )
                     }
-                    Err(e) => tracing::error!(error = %e, "backup pass failed"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "backup pass failed");
+                        *last_error.lock().unwrap() = Some(e);
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_secs(settings.interval_secs));
             }

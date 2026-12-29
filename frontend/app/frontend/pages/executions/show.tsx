@@ -20,7 +20,7 @@ import { useClipboard } from "@/hooks/use-clipboard"
 import EnvLayout from "@/layouts/env-layout"
 import { executionPath } from "@/lib/execution-path"
 import { bytes, count, ms, when } from "@/lib/format"
-import { truncationNotice } from "@/lib/truncation"
+import { omittedNotice, truncationNotice } from "@/lib/truncation"
 import * as R from "@/routes"
 import type { ExceptionDetail, SharedProps, TimelineEntry } from "@/types"
 
@@ -195,6 +195,11 @@ function droppedBytes(x: Execution): number | null {
   return typeof b === "number" ? b : null
 }
 
+// Left out on purpose by the app's railwatch_sample_details.
+function detailsOmitted(x: Execution): number {
+  return Number(x.detail.details_omitted ?? 0)
+}
+
 function markdownReport(p: Props, x: Execution) {
   const lines: string[] = []
   lines.push(`# ${x.name}`)
@@ -214,6 +219,10 @@ function markdownReport(p: Props, x: Execution) {
     lines.push(
       `> ${truncationNotice(p.recorded_children ?? p.timeline.length, dropped, droppedBytes(x))}`,
     )
+  }
+  if (detailsOmitted(x)) {
+    lines.push("")
+    lines.push(`> ${omittedNotice(detailsOmitted(x))}`)
   }
   if (p.exceptions.length > 0) {
     lines.push("")
@@ -409,6 +418,14 @@ export default function ExecutionShow(p: Props) {
               droppedBytes(x),
             )}
           </span>
+        </p>
+      )}
+      {detailsOmitted(x) > 0 && (
+        <p
+          role="status"
+          className="text-muted-foreground rounded-md border px-3 py-2 text-sm"
+        >
+          {omittedNotice(detailsOmitted(x))}
         </p>
       )}
       {p.trace.length > 1 && (

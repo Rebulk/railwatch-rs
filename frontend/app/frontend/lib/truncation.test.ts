@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { truncationNotice } from "@/lib/truncation"
+import { omittedNotice, truncationNotice } from "@/lib/truncation"
 
 describe("truncationNotice", () => {
   it("states what was recorded, what was dropped, and why", () => {
@@ -13,5 +13,12 @@ describe("truncationNotice", () => {
     expect(truncationNotice(10, 5, null)).toBe(
       "10 of 15 child records recorded; 5 dropped because this execution's tree outgrew the per-execution limit (10,000 records or execution_buffer_bytes). What is below is the first 66.7% of it.",
     )
+  })
+})
+
+describe("omittedNotice", () => {
+  it("says the details were left out and the numbers are whole", () => {
+    expect(omittedNotice(21)).toContain("(21 records)")
+    expect(omittedNotice(21)).toContain("are exact")
   })
 })
