@@ -177,8 +177,11 @@ fn attach_all(conn: &Connection, dir: &Path) -> rusqlite::Result<Attached> {
         // reads the same rows through its own plan.
         let added = hint.is_some_and(|i| crate::schema::ADDED_INDEXES.iter().any(|(n, _)| *n == i));
         let branch = |a: &str| -> rusqlite::Result<String> {
-            let hinted = !added || crate::schema::has_index(conn, a, hint.unwrap_or_default())?;
-            Ok(if hinted { format!("SELECT * FROM {a}.\"{table}\" {h}") } else { format!("SELECT * FROM {a}.\"{table}\"") })
+            if !added || crate::schema::has_index(conn, a, hint.unwrap_or_default())? {
+                return Ok(format!("SELECT * FROM {a}.\"{table}\" {h}"));
+            }
+            let instead = crate::schema::hint_without(conn, a, hint.unwrap_or_default())?;
+            Ok(format!("SELECT * FROM {a}.\"{table}\"{}", instead.map_or(String::new(), |i| format!(" INDEXED BY {i}"))))
         };
         let parts: Vec<String> = if sources.is_empty() { vec![branch("m")?] } else { sources.iter().map(|a| branch(a)).collect::<rusqlite::Result<_>>()? };
         conn.execute_batch(&format!("CREATE TEMP VIEW \"{}\" AS {}", hinted_view(table, *hint), parts.join(" UNION ALL ")))?;
@@ -415,7 +418,8 @@ fn aggregate_over(
             let added = |i: &str| crate::schema::ADDED_INDEXES.iter().any(|(a, _)| *a == i);
             let hinted = match index {
                 Some(i) if !added(i) || crate::schema::has_index(conn, &f.alias, i)? => format!(" INDEXED BY {i}"),
-                _ => String::new(),
+                Some(i) => crate::schema::hint_without(conn, &f.alias, i)?.map_or(String::new(), |i| format!(" INDEXED BY {i}")),
+                None => String::new(),
             };
             // ?i -> this branch's own slot, in one pass over the SQL.
             let sql = renumber(&inner.replace("{t}", &format!("{}.\"{table}\" AS \"{table}\"{hinted}", f.alias)), k * n);
@@ -448,6 +452,9 @@ const HINTED: &[(&str, Option<&str>)] = &[
     ("executions", Some("idx_executions_kind_tenant_cursor")),
     ("executions", Some("index_executions_on_kind_and_occurred_at")),
     ("executions", Some(crate::schema::REQUEST_INDEX)),
+    ("executions", Some(crate::schema::NOTABLE_INDEX)),
+    ("executions", Some(crate::schema::STATUS_INDEX)),
+    ("exceptions", Some(crate::schema::BROWSER_INDEX)),
     ("executions", Some(crate::schema::SESSION_INDEX)),
     ("visits", Some(crate::schema::VISIT_SESSION_INDEX)),
 ];

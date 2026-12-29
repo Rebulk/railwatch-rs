@@ -30,8 +30,24 @@ def inflate(args):
     c.execute("PRAGMA synchronous = off")
     c.execute("PRAGMA cache_size = -400000")
     c.execute("BEGIN")
+    # In time order, jobs and visits among the requests as they come in: rows
+    # of a kind written together would share pages, and read far too fast.
+    for part in range(PARTS):
+        insert(c, day, n, part)
+    c.execute("COMMIT")
+    c.execute("PRAGMA journal_mode = wal")
+    c.close()
+    return os.path.getsize(path)
+
+
+PARTS = 1000
+
+
+def insert(c, day, n, part):
+    def of(total):
+        return f"WITH RECURSIVE n(i) AS (SELECT {total * part // PARTS} UNION ALL SELECT i + 1 FROM n WHERE i < {total * (part + 1) // PARTS - 1})"
     c.execute(f"""
-      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {n - 1}),
+      {of(n)},
       r AS (SELECT i, (i * 7919) % {n} AS h FROM n),
       s AS (SELECT i, h,
         CASE WHEN h < 40 THEN '/mcp/oauth/' || (h % 4) WHEN i % 10 < 6 THEN '/api/v1/ingest/scale' WHEN i % 10 = 6 THEN '/orders/' || (h % 3000)
@@ -41,16 +57,22 @@ def inflate(args):
       INSERT INTO executions (id, execution_id, trace_id, kind, name, method, route, group_hash, status, occurred_at, duration, user_ref, app_tenant, detail)
       SELECT {int(day.replace('-', ''))} * 1000000 + i, lower(hex(randomblob(16))), lower(hex(randomblob(16))), 'request',
         'GET ' || substr(path, 1, 6), 'GET', substr(path, 1, 6), substr(hex(path) || '00000000000000000000000000000000', 1, 32),
-        CASE WHEN h % 50 = 0 THEN 404 ELSE 200 END,
+        CASE WHEN h % 100000 = 7 THEN 500 WHEN h % 250 = 0 THEN 404 WHEN h % 90 = 1 THEN 302 ELSE 200 END,
         strftime('%Y-%m-%d %H:%M:%S', '{day}', '+' || (i * 80000 / {n}) || ' seconds') || printf('.%06d', i % 1000000),
-        1000 + h % 90000, who, CASE WHEN who IS NULL THEN 'plant' ELSE 'site' || (h % 20) END,
+        CASE WHEN h % 300 = 3 THEN 1500000 ELSE 1000 + h % 90000 END, who, CASE WHEN who IS NULL THEN 'plant' ELSE 'site' || (h % 20) END,
         json_object('ip', '10.' || (h % 5) || '.0.' || (h % 250), 'path', path, 'user_agent', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/143 ' || (h % 9),
-          'headers', json_object('Cf-Ipcountry', 'US', 'Referer', 'https://app.example.com' || path, 'Accept', hex(randomblob(300))), 'response_size', h % 9000)
+          'headers', json_object('Cf-Ipcountry', 'US', 'Referer', 'https://app.example.com' || path, 'Accept', hex(randomblob(300))), 'response_size', h % 9000, 'halted_callback', CASE WHEN h % 90 = 1 THEN 'authenticate' END)
       FROM s""")
-    c.execute("COMMIT")
-    c.execute("PRAGMA journal_mode = wal")
-    c.close()
-    return os.path.getsize(path)
+    # Jobs, and requests and visits of browser sessions.
+    c.execute(f"""
+      {of(7000)}
+      INSERT INTO executions (id, execution_id, kind, name, group_hash, occurred_at, duration, queue, queue_latency, outcome, detail)
+      SELECT {int(day.replace('-', ''))} * 1000000 + 700000 + i, lower(hex(randomblob(16))), 'job_attempt', 'Job' || (i % 50), 'job' || (i % 50),
+        strftime('%Y-%m-%d %H:%M:%S', '{day}', '+' || (i * 11) || ' seconds'), 5000, 'q' || (i % 8), i, 'processed', hex(randomblob(400)) FROM n""")
+    c.execute(f"""
+      {of(3000)}
+      INSERT INTO visits (duration, occurred_at, session_id, tab_id, status, user_ref)
+      SELECT 300, strftime('%Y-%m-%d %H:%M:%S', '{day}', '+' || (i * 25) || ' seconds'), 's' || (i / 60), 't' || (i / 30), 'success', 'u' || (i / 60) FROM n""")
 
 
 def build(bins, d, n=480000, days=8):
@@ -84,6 +106,10 @@ def build(bins, d, n=480000, days=8):
     c.execute("INSERT INTO api_tokens (user_id, name, scopes, token_digest, created_at, updated_at) SELECT id, 'perf', ?, ?, datetime('now'), datetime('now') FROM users LIMIT 1",
               (json.dumps(["mcp", "read", "security"]), hashlib.sha256(raw.encode()).hexdigest()))
     c.commit()
+    # A second token without the security scope: no address findings.
+    c.execute("INSERT INTO api_tokens (user_id, name, scopes, token_digest, created_at, updated_at) SELECT id, 'plain', ?, ?, datetime('now'), datetime('now') FROM users LIMIT 1",
+              (json.dumps(["mcp", "read"]), hashlib.sha256((raw + "p").encode()).hexdigest()))
+    c.commit()
     json.dump({"token": raw, "user": c.execute("SELECT id FROM users").fetchone()[0]}, open(f"{d}/bench.json", "w"))
 
 
@@ -97,6 +123,17 @@ CASES = {
     "path prefix, path x status, 24h": ("query_requests", {"window": "24h", "group_by": ["path", "status"], "q": "path:/mcp/oauth*"}),
     "search_requests user, 7d": ("search_requests", {"window": "7d", "q": "user:usher:23"}),
     "ip_activity, 7d": ("ip_activity", {"window": "7d", "ip": "10.1.0.31", "q": "user:usher:23"}),
+    "status:5xx, search_requests, 7d": ("search_requests", {"window": "7d", "q": "status:5xx"}),
+    "status:404, path, 7d": ("query_requests", {"window": "7d", "group_by": ["path"], "q": "status:404 path:/orders*"}),
+    "min_ms:1000, route, 7d": ("query_requests", {"window": "7d", "group_by": ["route"], "q": "min_ms:1000"}),
+    "halted, 7d": ("query_requests", {"window": "7d", "group_by": ["halted"], "q": "halted:true"}),
+    "security_summary, 24h": ("security_summary", {"window": "24h"}),
+    "security_summary, 7d": ("security_summary", {"window": "7d"}),
+    "security_summary, no addresses, 24h": ("security_summary", {"window": "24h"}),
+    "security_summary, no addresses, 7d": ("security_summary", {"window": "7d"}),
+    "status:302, path, 7d": ("query_requests", {"window": "7d", "group_by": ["path"], "q": "status:302"}),
+    "list_jobs, 7d": ("list_jobs", {"window": "7d"}),
+    "list_sessions, 7d": ("list_sessions", {"window": "7d"}),
     "no filter, user, 7d": ("query_requests", {"window": "7d", "group_by": ["user"]}),
 }
 
@@ -108,9 +145,12 @@ def run(d, out, *bins):
         "SELECT ap.slug, e.name FROM environments e JOIN applications ap ON ap.id = e.application_id LIMIT 1").fetchone()
     print("| case | " + " | ".join(f"{x.split('=')[0]} cold ms | MiB | warm ms" for x in bins) + " |\n|---|" + "---:|" * 3 * len(bins))
     differ = False
+    only = re.compile(os.environ.get("CASES", ""))
     for name, (tool, args) in CASES.items():
+        if not only.search(name):
+            continue
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"application_slug": app, "environment": env, **args}}}
-        json.dump([{"name": name, "path": "/mcp", "body": body, "authorization": "Bearer " + b["token"]}], open(f"{out}/case.json", "w"))
+        json.dump([{"name": name, "path": "/mcp", "body": body, "authorization": "Bearer " + b["token"] + ("p" if "no addresses" in name else "")}], open(f"{out}/case.json", "w"))
         row, answers = [], []
         for x in bins:
             label, path = x.split("=")

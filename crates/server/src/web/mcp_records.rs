@@ -222,13 +222,14 @@ impl Mcp<'_> {
 /// Each job class's latest queue and its average queue latency (ms) over
 /// [from, to], as (group_hash, queue, latency).
 fn class_latency(conn: &Connection, from: i64, to: i64) -> rusqlite::Result<Vec<(String, Value, Value)>> {
-    let binds: [rusqlite::types::Value; 3] = ["job_attempt".to_string().into(), db::qt(from).into(), db::qt(to).into()];
-    let per_file = crate::storage::reader::aggregate(
+    let binds: [rusqlite::types::Value; 2] = [db::qt(from).into(), db::qt(to).into()];
+    let index = crate::schema::JOBS_INDEX;
+    let per_file = crate::storage::reader::aggregate_hinted(
         conn,
         "executions",
-        (from, to),
+        crate::storage::reader::Hint { window: (from, to), inside: index, outside: index },
         "SELECT \"executions\".\"group_hash\" AS g, MAX(\"executions\".\"queue\") AS q, SUM(queue_latency) AS lat, COUNT(queue_latency) AS lat_n FROM {t} \
-         WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 GROUP BY \"executions\".\"group_hash\"",
+         WHERE \"executions\".\"kind\" = 'job_attempt' AND \"executions\".\"occurred_at\" BETWEEN ?1 AND ?2 GROUP BY \"executions\".\"group_hash\"",
         "SELECT g, MAX(q), CAST(SUM(lat) AS REAL) / SUM(lat_n) FROM {u} GROUP BY g",
         &binds,
     )?;
@@ -237,7 +238,7 @@ fn class_latency(conn: &Connection, from: i64, to: i64) -> rusqlite::Result<Vec<
         None => db::query(
             conn,
             "SELECT \"executions\".\"group_hash\", MAX(\"executions\".\"queue\"), AVG(queue_latency) FROM \"executions\" \
-             WHERE \"executions\".\"kind\" = ?1 AND \"executions\".\"occurred_at\" BETWEEN ?2 AND ?3 GROUP BY \"executions\".\"group_hash\"",
+             WHERE \"executions\".\"kind\" = 'job_attempt' AND \"executions\".\"occurred_at\" BETWEEN ?1 AND ?2 GROUP BY \"executions\".\"group_hash\"",
             rusqlite::params_from_iter(binds.iter()),
         )?,
     };

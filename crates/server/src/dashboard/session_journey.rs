@@ -635,7 +635,7 @@ pub fn list(conn: &Connection, (from, to): (i64, i64), user: Option<&str>, has_e
          MAX(\"visits\".\"occurred_at\") AS \"last\", COUNT(*) AS \"n\", SUM(\"visits\".\"status\" = 'error') AS \"errors\", \
          group_concat(DISTINCT \"visits\".\"user_ref\") AS \"users\" \
          FROM {t} WHERE \"visits\".\"session_id\" IS NOT NULL AND \"visits\".\"occurred_at\" BETWEEN ?1 AND ?2 GROUP BY 1, 2";
-    let hint = crate::storage::reader::Hint { window: (from, to), inside: "index_visits_on_occurred_at", outside: "index_visits_on_occurred_at" };
+    let hint = crate::storage::reader::Hint { window: (from, to), inside: crate::schema::VISITS_INDEX, outside: crate::schema::VISITS_INDEX };
     let rows = match crate::storage::reader::aggregate_hinted(conn, "visits", hint, inner, "SELECT * FROM {u}", &binds)? {
         Some(rows) => rows,
         None => db::query(conn, &inner.replace("{t}", "\"visits\""), rusqlite::params_from_iter(binds.iter()))?,
@@ -647,11 +647,14 @@ pub fn list(conn: &Connection, (from, to): (i64, i64), user: Option<&str>, has_e
         s.visit_errors += r.i("errors").unwrap_or(0);
     }
     // Browser errors are few: read them through the view.
+    let table = filter_query::added_index(conn, "exceptions", crate::schema::BROWSER_INDEX)?.unwrap_or_else(|| "\"exceptions\"".into());
     let browser = db::query(
         conn,
-        "SELECT json_extract(\"exceptions\".\"context\", '$.browser.session') AS \"sid\", COUNT(*) AS \"n\", MIN(\"exceptions\".\"occurred_at\") AS \"first\", \
-         MAX(\"exceptions\".\"occurred_at\") AS \"last\", group_concat(DISTINCT \"exceptions\".\"user_ref\") AS \"users\" FROM \"exceptions\" \
-         WHERE \"exceptions\".\"source\" = 'browser' AND \"exceptions\".\"occurred_at\" BETWEEN ?1 AND ?2 GROUP BY 1",
+        &format!(
+            "SELECT json_extract(\"exceptions\".\"context\", '$.browser.session') AS \"sid\", COUNT(*) AS \"n\", MIN(\"exceptions\".\"occurred_at\") AS \"first\", \
+         MAX(\"exceptions\".\"occurred_at\") AS \"last\", group_concat(DISTINCT \"exceptions\".\"user_ref\") AS \"users\" FROM {table} \
+         WHERE \"exceptions\".\"source\" = 'browser' AND \"exceptions\".\"occurred_at\" BETWEEN ?1 AND ?2 GROUP BY 1"
+        ),
         rusqlite::params_from_iter(binds.iter()),
     )?;
     for r in browser {

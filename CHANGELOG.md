@@ -33,6 +33,10 @@ tag is a release candidate (marked pre-release, not "latest", so
   instead of by reading every request in the window, which on a busy app ran
   into the 30-second limit (`query_requests`, `search_requests`, the API and
   the dashboard's requests page).
+- Failed, slow (a second or longer), halted, rate-limited and refused
+  requests, `security_summary`, `list_jobs` and `list_sessions` read small
+  indexes of their own instead of every request in the window. As with
+  `path:`, days that exist at the upgrade get them once they are two days old.
 - One path's requests (`path:`, `probe:true`) over 7 or 30 days are found
   through a new index. New day files have it; existing ones get it in the
   background once they are two days old, so a window that includes the day of

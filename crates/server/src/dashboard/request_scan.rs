@@ -1192,7 +1192,7 @@ mod per_day_tests {
         for (q, seeks, rows) in [
             ("path:/mcp/oauth*", true, 20),
             ("path:oauth/tok", true, 20),
-            ("path:/mcp/oauth* status:404", true, 10),
+            ("path:/mcp/oauth* status:200", true, 10),
             ("path:/it's*", true, 10),
             ("path:/mcp*|/it's*", true, 30),
             ("path:/mcp/oauth* after:2026-10-09T00:00:00Z", true, 4),
@@ -1295,7 +1295,7 @@ mod per_day_tests {
                         format!("g{}", id % 3),
                         [200, 302, 301, 401, 404, 500, 304][(id % 7) as usize],
                         format!("{day} {:02}:{:02}:00.{id:06}", i % 24, i % 60),
-                        1000 + id,
+                        if id % 13 == 0 { 1_000_000 + id } else { 1000 + id },
                         (id % 3 == 0).then(|| format!("u{}", id % 4)),
                         d.to_string()
                     ],
@@ -1333,6 +1333,14 @@ mod per_day_tests {
             "outcome:redirected_to_auth|redirected",
             "outcome:refused|error",
             "probe:true outcome:served status:2xx|3xx",
+            "status:4xx",
+            "status:404|5xx path:/orders",
+            "status:3xx",
+            "status:3xx|4xx",
+            "outcome:refused",
+            "min_ms:1000",
+            "min_ms:1",
+            "halted:authenticate status:4xx",
         ];
         let all: Vec<Key> = KEYS.iter().filter_map(|k| Key::parse(k)).collect();
         let mut out = vec![];
@@ -1386,7 +1394,10 @@ mod per_day_tests {
         let file = dir.join("t.sqlite3");
         let t = crate::tenants::open_tenant(&file).unwrap();
         // A file made before the index (an older server's).
-        t.execute_batch(&format!("DROP INDEX {}", crate::schema::REQUEST_INDEX)).unwrap();
+        use crate::schema::{NOTABLE_INDEX, PATH_INDEX, REQUEST_INDEX, STATUS_INDEX};
+        let ours = [REQUEST_INDEX, NOTABLE_INDEX, STATUS_INDEX, PATH_INDEX];
+        let drop_ours = ours.map(|i| format!("DROP INDEX {i};")).concat();
+        t.execute_batch(&drop_ours).unwrap();
         t.execute_batch("BEGIN").unwrap();
         varied_requests(&t, &["2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16"]);
         t.execute_batch("COMMIT").unwrap();
@@ -1405,8 +1416,8 @@ mod per_day_tests {
                 let c = rusqlite::Connection::open(&p).unwrap();
                 let has = crate::schema::has_index(&c, "main", crate::schema::REQUEST_INDEX).unwrap();
                 match (indexed.contains(&day.as_str()), has) {
-                    (true, false) => assert_eq!(crate::schema::add_missing_indexes(&c).unwrap(), 1),
-                    (false, true) => c.execute_batch(&format!("DROP INDEX {}", crate::schema::REQUEST_INDEX)).unwrap(),
+                    (true, false) => assert_eq!(crate::schema::add_missing_indexes(&c).unwrap(), ours.len()),
+                    (false, true) => c.execute_batch(&drop_ours).unwrap(),
                     _ => {}
                 }
             }
@@ -1415,7 +1426,15 @@ mod per_day_tests {
         let all = split("all", &["2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16"]);
         let none = split("none", &[]);
         let some = split("some", &["2026-10-13", "2026-10-15"]);
-        for (name, c) in [("indexed", &all), ("unindexed", &none), ("half", &some)] {
+        // Files of the release before: the request index and none since.
+        let older = split("older", &["2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16"]);
+        drop(older);
+        for day in ["2026-10-13", "2026-10-15"] {
+            let c = rusqlite::Connection::open(crate::storage::layout::day_path(&dir.join("older"), crate::storage::layout::Tier::Core, day)).unwrap();
+            c.execute_batch(&format!("DROP INDEX {NOTABLE_INDEX}; DROP INDEX {STATUS_INDEX}; DROP INDEX {PATH_INDEX}")).unwrap();
+        }
+        let older = crate::storage::reader::open(&dir.join("older")).unwrap().0;
+        for (name, c) in [("indexed", &all), ("unindexed", &none), ("half", &some), ("older", &older)] {
             let got = security_reads(c, from, to);
             assert_eq!(got.len(), want.len());
             for (g, w) in got.iter().zip(&want) {
@@ -1444,12 +1463,26 @@ mod per_day_tests {
         let t = crate::tenants::open_tenant(&dir.join("t.sqlite3")).unwrap();
         // The detail column's position in executions.
         let detail: i64 = t.query_row("SELECT cid FROM pragma_table_info('executions') WHERE name = 'detail'", [], |r| r.get(0)).unwrap();
-        for q in ["", "ip:1.2.3.4", "ua:curl ip:10.0.0.0/8", "rate_limited:search halted:true unpermitted:role", "outcome:served|refused"] {
+        for (q, index) in [
+            ("", crate::schema::REQUEST_INDEX),
+            ("ip:1.2.3.4", crate::schema::REQUEST_INDEX),
+            ("ua:curl ip:10.0.0.0/8", crate::schema::REQUEST_INDEX),
+            ("outcome:served|refused", crate::schema::REQUEST_INDEX),
+            ("halted:false status:200|404", crate::schema::STATUS_INDEX),
+            ("rate_limited:search halted:true unpermitted:role", crate::schema::NOTABLE_INDEX),
+            ("status:4xx|500", crate::schema::NOTABLE_INDEX),
+            ("min_ms:1500", crate::schema::NOTABLE_INDEX),
+            ("outcome:refused|error", crate::schema::NOTABLE_INDEX),
+        ] {
             let p = parse(Some(q));
             let cond = requests(&t, &p, 0, i64::MAX / 2).unwrap();
             // scan's own statement, as EXPLAIN: no Column read of the table's detail.
             let sql = crate::dashboard::request_scan::scan_sql(&t, &cond, 10).unwrap();
-            assert!(sql.contains(&format!("INDEXED BY {}", crate::schema::REQUEST_INDEX)), "{q}: {sql}");
+            assert!(sql.contains(&format!("INDEXED BY {index}")), "{q}: {sql}");
+            // The status index holds no request field: a seek reads the row.
+            if index == crate::schema::STATUS_INDEX {
+                continue;
+            }
             let mut stmt = t.prepare(&format!("EXPLAIN {sql}")).unwrap();
             let ops: Vec<(String, i64, i64, String)> = stmt
                 .query_map(rusqlite::params_from_iter(cond.binds.iter()), |r| {
