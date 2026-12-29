@@ -310,6 +310,46 @@ impl ReadPools {
         Reader { conn: Some(c), pool }
     }
 
+    /// A second reader for a caller that already holds one, to read two
+    /// things at once. Never waits (two such callers would wait for each
+    /// other), never takes the tenant's or the server's last one, and never
+    /// closes another tenant's: None, and the caller reads one after the
+    /// other.
+    pub fn spare(&self, slug: &str) -> Option<Reader> {
+        let pool = self.pools.lock().unwrap().get(slug)?.clone();
+        let popped = {
+            // Decided and taken under the same locks: two callers at once
+            // must not both see the same last-but-one.
+            let mut open = pool.open.lock().unwrap();
+            let mut idle = pool.idle.lock().unwrap();
+            let mut total = self.total.lock().unwrap();
+            let can_open = self.per_tenant.saturating_sub(*open).min(self.max_open.saturating_sub(*total));
+            if idle.len() + can_open < 2 {
+                return None;
+            }
+            let popped = idle.pop();
+            if popped.is_none() {
+                *open += 1;
+                *total += 1;
+            }
+            popped
+        };
+        let opened = match popped {
+            Some(mut c) => match c.days.as_mut() {
+                Some((dir, attached)) => crate::storage::reader::refresh(&c.conn, dir, attached).map(|_| c),
+                None => Ok(c),
+            },
+            None => open_pooled(&self.dir, slug),
+        };
+        match opened {
+            Ok(c) => Some(self.checked_out(c, pool)),
+            Err(_) => {
+                pool.closed(1);
+                None
+            }
+        }
+    }
+
     pub fn get(&self, slug: &str) -> rusqlite::Result<Reader> {
         let mut pools = self.pools.lock().unwrap();
         if self.forgotten.lock().unwrap().contains(slug) {
@@ -387,6 +427,23 @@ mod tests {
 
     fn sqlite_fds(root: &Path) -> usize {
         std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).filter(|t| t.starts_with(root)).count()
+    }
+
+    /// Two callers each holding a reader and wanting a second must not wait
+    /// for each other, and the last reader is left for somebody else.
+    #[test]
+    fn a_spare_reader_is_never_the_last_and_never_waited_for() {
+        let root = tenants("spare", &["a"]);
+        let pools = ReadPools::new(root.clone(), 3);
+        let first = pools.get("a").unwrap();
+        let second = pools.spare("a").expect("one of two left");
+        assert!(pools.spare("a").is_none(), "the last one stays");
+        let third = pools.get("a").unwrap();
+        assert!(pools.spare("a").is_none());
+        drop((first, second));
+        assert!(pools.spare("a").is_some(), "returned readers are spare again");
+        drop(third);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A reader idle past the timeout is closed, with its file handles, and

@@ -211,11 +211,18 @@ impl Mcp<'_> {
         let span = to - from;
         let window = crate::dashboard::window::Window::preset(Some(&a.s("window")), self.now).key;
         self.with_telemetry(&env, |conn| {
-            let now = Pass::read(conn, from, to)?;
-            let before = Pass::read(conn, from - span, from - 1)?;
             // Every address's requests in both windows, for new_ips: only
             // shown with security access.
-            let (addrs, addrs_before) = if access { (addresses(conn, from, to)?, addresses(conn, from - span, from - 1)?) } else { Default::default() };
+            let addresses = |c: &Connection, from, to| if access { addresses(c, from, to) } else { Ok(Default::default()) };
+            // Four reads of every request in a window, on as many readers as
+            // are free.
+            let slug = &env.slug;
+            let ((now, addrs), (before, addrs_before)) = self.both(
+                slug,
+                conn,
+                |c| self.both(slug, c, |c| Pass::read(c, from, to), |c| addresses(c, from, to)),
+                |c| self.both(slug, c, |c| Pass::read(c, from - span, from - 1), |c| addresses(c, from - span, from - 1)),
+            )?;
             // A count from a read that stopped at the cap is a floor: it is
             // not compared, and its finding says so.
             let severity = |n: i64, nb: i64, floor: i64, capped: bool| if capped { "low" } else { severity(n, nb, floor) };
