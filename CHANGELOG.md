@@ -7,6 +7,10 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- `railwatch mcp-calls` shows how long each MCP tool took, how much it
+  returned and what was stopped, refused or cut short, over the last days.
+  The server keeps the tool, argument names, window, time and size of each
+  call for about four months, never what was asked.
 - Quota alerts ("reached 80% of its monthly event quota") are sent only when
   the server enforces the quota. Without `RAILWATCH_ENFORCE_QUOTA=1` nothing
   is turned away, so there is nothing to warn about.

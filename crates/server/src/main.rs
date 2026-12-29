@@ -65,6 +65,7 @@ const USAGE: &str = "usage:
   railwatch integrations test <id>
   railwatch digest send --dry-run [--account ID]   print the weekly digests a run now would send
   railwatch doctor
+  railwatch mcp-calls [--days N]         how long the MCP tools took, how much they returned and what failed
   railwatch upgrade [--version vX.Y.Z] [--allow-downgrade]
                                          as root: install.sh from the release, re-run (zero-drop restart);
                                          an older release only with --allow-downgrade
@@ -244,6 +245,11 @@ fn main() -> ExitCode {
         ["serve"] | [] => serve(),
         ["setup", rest @ ..] => setup(rest),
         ["doctor"] => doctor(),
+        ["mcp-calls"] => mcp_calls(7),
+        ["mcp-calls", "--days", n] => match n.parse() {
+            Ok(n @ 1..=92) => mcp_calls(n),
+            _ => usage(),
+        },
         ["integrations"] => integrations(false),
         ["integrations", "--show-secrets"] => integrations(true),
         ["integrations", "test", id] => integration_test(id),
@@ -544,6 +550,16 @@ fn restore() -> ExitCode {
 
 // ---------------------------------------------------------------------------
 // setup
+
+fn mcp_calls(days: i64) -> ExitCode {
+    match railwatch_server::web::mcp::calls::report(&config().data_dir, days, railwatch_server::time::now_micros() / 1_000_000) {
+        Ok(r) => {
+            print!("{r}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
 
 fn flag<'a>(rest: &[&'a str], name: &str) -> Option<&'a str> {
     rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1).copied())
@@ -1606,6 +1622,7 @@ fn serve() -> ExitCode {
             tokio::spawn(w.run_forever(jobs_stopped.clone()))
         });
         let followups_task = tokio::spawn(followups::run_with(control.clone(), followups_rx, true, Some(jobs.background.clone())));
+        railwatch_server::web::mcp::calls::record_to(&cfg.data_dir);
         let web_state = match WebState::new(control, cfg.clone(), tenants.clone()) {
             Ok(mut s) => {
                 s.readers = readers;

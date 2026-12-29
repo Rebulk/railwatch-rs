@@ -39,6 +39,8 @@ use super::mcp_summary;
 mod answers;
 #[path = "mcp_audit.rs"]
 mod audit;
+#[path = "mcp_calls.rs"]
+pub mod calls;
 #[path = "mcp_compact.rs"]
 mod compact;
 #[path = "mcp_compare.rs"]
@@ -730,6 +732,7 @@ impl Mcp<'_> {
             return error(id, -32602, &m);
         }
         let a = Args(&args);
+        let started = std::time::Instant::now();
         let result = match name_s {
             "list_applications" => self.list_applications(),
             "list_issues" => self.list_issues(&a),
@@ -767,6 +770,15 @@ impl Mcp<'_> {
             "add_comment" => self.add_comment(&a),
             _ => unreachable!("known tool"),
         };
+        let (outcome, bytes) = match &result {
+            Ok(text) if text.len() > mcp_summary::MAX_RESULT_BYTES => ("cut", text.len()),
+            Ok(text) if text.starts_with("{\"error\"") => ("refused", text.len()),
+            Ok(text) => ("ok", text.len()),
+            Err(Fail::Invalid(m)) => ("refused", m.len()),
+            Err(Fail::TimedOut) => ("timeout", 0),
+            Err(Fail::Internal(_) | Fail::Unrescued) => ("error", 0),
+        };
+        calls::record(&calls::Call { tool: name_s, args: &args, outcome, took: started.elapsed(), bytes }, self.now);
         match result {
             Ok(text) => success(id, json!({"content": [{"type": "text", "text": mcp_summary::cap(text, mcp_summary::MAX_RESULT_BYTES, narrow_hint(name_s))}]})),
             Err(Fail::Invalid(m)) => error(id, -32602, &m),
