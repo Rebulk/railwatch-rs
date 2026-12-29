@@ -366,10 +366,15 @@ impl Config {
                 as usize;
         let enforce_quota = get("enforce_quota", &["RAILWATCH_ENFORCE_QUOTA"]).is_some_and(|v| truthy(&v));
         let d = crate::storage::retention::Tiers::default();
+        let log_days = num(get("log_retention_days", &["RAILWATCH_LOG_RETENTION_DAYS"]), "log_retention_days", d.log_days as u64)?;
+        if log_days > crate::storage::retention::MAX_LOG_DAYS as u64 {
+            return Err(format!("log_retention_days must be at most {}", crate::storage::retention::MAX_LOG_DAYS));
+        }
         let tiers = crate::storage::retention::Tiers {
             detail_days: num(get("detail_retention_days", &["RAILWATCH_DETAIL_RETENTION_DAYS"]), "detail_retention_days", d.detail_days as u64)? as i64,
             core_days_max: num(get("core_retention_days_max", &["RAILWATCH_CORE_RETENTION_DAYS_MAX"]), "core_retention_days_max", d.core_days_max as u64)?
                 as i64,
+            log_days: log_days as i64,
             exemplars_per_hour: num(get("exemplars_per_hour", &["RAILWATCH_EXEMPLARS_PER_HOUR"]), "exemplars_per_hour", d.exemplars_per_hour as u64)? as usize,
         };
         if tiers.detail_days < 1 || tiers.core_days_max < 1 {
@@ -656,6 +661,7 @@ impl Config {
             ("new_issues_per_account_per_hour".into(), self.new_issues.new_issues_per_account_per_hour.to_string(), src("new_issues_per_account_per_hour")),
             ("detail_retention_days".into(), self.tiers.detail_days.to_string(), src("detail_retention_days")),
             ("core_retention_days_max".into(), self.tiers.core_days_max.to_string(), src("core_retention_days_max")),
+            ("log_retention_days".into(), self.tiers.log_days.to_string(), src("log_retention_days")),
             ("exemplars_per_hour".into(), self.tiers.exemplars_per_hour.to_string(), src("exemplars_per_hour")),
             ("max_data_bytes".into(), describe_bytes(self.budget.max_data_bytes), src("max_data_bytes")),
             ("min_free_bytes".into(), describe_bytes(self.budget.min_free_bytes), src("min_free_bytes")),

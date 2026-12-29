@@ -581,7 +581,7 @@ fn per_day_files(dir: &Path, files: &mut Vec<PathBuf>) {
             return;
         }
     }
-    for tier in [crate::storage::layout::Tier::Core, crate::storage::layout::Tier::Detail] {
+    for tier in crate::storage::layout::DAY_TIERS {
         let tier_dir = dir.join(tier.dir());
         // read_dir follows a symlinked tier directory, so check it first.
         match std::fs::symlink_metadata(&tier_dir) {

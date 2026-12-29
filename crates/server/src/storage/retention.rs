@@ -3,7 +3,8 @@
 //!
 //! | tier   | holds                                         | default |
 //! |--------|-----------------------------------------------|---------|
-//! | detail | queries, cache events, views, logs, spans     | 7 days  |
+//! | detail | queries, cache events, views, spans           | 7 days  |
+//! | logs   | log lines, one file a week                    | as core |
 //! | core   | executions, exceptions, the rest; exemplars   | 30 days (the account's retention_days, capped at 90) |
 //! | meta   | rollups, release_health                       | 13 months (PruneTelemetryJob) |
 //!
@@ -20,20 +21,27 @@ use rusqlite::Connection;
 use super::exemplars;
 use super::layout::{self, Tier};
 
-/// Tier lengths (Config: RAILWATCH_DETAIL_RETENTION_DAYS,
+/// Tier lengths (Config: RAILWATCH_DETAIL_RETENTION_DAYS, RAILWATCH_LOG_RETENTION_DAYS,
 /// RAILWATCH_CORE_RETENTION_DAYS_MAX, RAILWATCH_EXEMPLARS_PER_HOUR).
 #[derive(Debug, Clone, Copy)]
 pub struct Tiers {
     pub detail_days: i64,
     /// The core tier follows the account's retention_days up to this cap.
     pub core_days_max: i64,
+    /// Logs, which can outlive their requests; 0 keeps them as long as core.
+    pub log_days: i64,
     /// Slowest executions kept per (kind, group, hour); errored ones always.
     pub exemplars_per_hour: usize,
 }
 
+/// The most `log_days` may be: with the default 90 core and 7 detail days,
+/// 25 weeks of log files still fit layout::MAX_FILES (125): meta, 91 core,
+/// 8 detail and 25 log files.
+pub const MAX_LOG_DAYS: i64 = 168;
+
 impl Default for Tiers {
     fn default() -> Self {
-        Tiers { detail_days: 7, core_days_max: 90, exemplars_per_hour: 3 }
+        Tiers { detail_days: 7, core_days_max: 90, log_days: 0, exemplars_per_hour: 3 }
     }
 }
 
@@ -41,6 +49,7 @@ impl Default for Tiers {
 pub struct Pruned {
     pub detail_files: usize,
     pub core_files: usize,
+    pub log_files: usize,
     pub bytes: u64,
     pub exemplar_executions: i64,
     pub exemplar_rows: i64,
@@ -50,11 +59,11 @@ pub struct Pruned {
     pub core_cutoff_micros: i64,
 }
 
-/// Days whose whole span ends at or before `cutoff_micros`.
+/// Files whose whole span ends at or before `cutoff_micros`.
 fn expired(dir: &Path, tier: Tier, cutoff_micros: i64) -> Vec<String> {
     layout::days(dir, tier)
         .into_iter()
-        .filter(|d| crate::time::parse_db_time(&format!("{d} 00:00:00")).is_some_and(|start| start + 86_400_000_000 <= cutoff_micros))
+        .filter(|d| crate::time::parse_db_time(&format!("{d} 00:00:00")).is_some_and(|start| start + tier.span_days() * 86_400_000_000 <= cutoff_micros))
         .collect()
 }
 
@@ -75,6 +84,10 @@ pub fn prune(dir: &Path, meta: &Connection, tiers: Tiers, retention_days: i64, n
     let detail_cutoff = floor_day(now_micros - detail_days * 86_400_000_000);
     let core_cutoff = floor_day(now_micros - core_days * 86_400_000_000);
     out.core_cutoff_micros = core_cutoff;
+
+    let log_days = if tiers.log_days == 0 { core_days } else { tiers.log_days };
+    let log_cutoff = floor_day(now_micros - log_days * 86_400_000_000);
+    let log_expired = expired(dir, Tier::Logs, log_cutoff);
 
     let core_expired = expired(dir, Tier::Core, core_cutoff);
     let detail_expired: Vec<String> = expired(dir, Tier::Detail, detail_cutoff).into_iter().filter(|d| !core_expired.contains(d)).collect();
@@ -100,6 +113,10 @@ pub fn prune(dir: &Path, meta: &Connection, tiers: Tiers, retention_days: i64, n
             out.bytes += remove(&layout::day_path(dir, Tier::Detail, day));
             out.bytes += remove(&layout::day_path(dir, Tier::Core, day));
             out.core_files += 1;
+        }
+        for week in &log_expired {
+            out.bytes += remove(&layout::day_path(dir, Tier::Logs, week));
+            out.log_files += 1;
         }
         // PruneTelemetryJob's aggregate cutoff (13 months), and the people
         // not seen within core retention. Small tables; plain DELETEs.
@@ -145,6 +162,26 @@ pub(super) fn remove(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::storage::layout::{day_path, meta_path, open_or_create};
+
+    #[test]
+    fn logs_keep_their_own_length() {
+        let dir = std::env::temp_dir().join(format!("rw-retention-logs-{}", crate::control::base58(8)));
+        let meta = open_or_create(&meta_path(&dir)).unwrap();
+        let now = crate::time::parse_db_time("2026-10-14 12:00:00").unwrap();
+        for day in ["2026-07-06", "2026-07-13", "2026-09-07", "2026-09-14", "2026-10-12"] {
+            open_or_create(&day_path(&dir, Tier::Logs, day)).unwrap();
+        }
+        open_or_create(&day_path(&dir, Tier::Core, "2026-08-01")).unwrap();
+        // 90 days: the cutoff is 2026-07-16, inside the week of 07-13.
+        let p = prune(&dir, &meta, Tiers { log_days: 90, ..Default::default() }, 30, now).unwrap();
+        assert_eq!((p.log_files, p.core_files), (1, 1));
+        assert_eq!(layout::days(&dir, Tier::Logs), vec!["2026-07-13", "2026-09-07", "2026-09-14", "2026-10-12"]);
+        // Unset: as long as the requests. The cutoff is 2026-09-14.
+        let p = prune(&dir, &meta, Tiers::default(), 30, now).unwrap();
+        assert_eq!(p.log_files, 2);
+        assert_eq!(layout::days(&dir, Tier::Logs), vec!["2026-09-14", "2026-10-12"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn drops_detail_after_7_days_and_core_after_retention() {

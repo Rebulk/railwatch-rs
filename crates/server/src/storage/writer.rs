@@ -47,7 +47,7 @@ use crate::ingest::mapper::{Bind, Row};
 use crate::ingest::writer::{Target, WriteError};
 
 /// Day files a writer keeps open between transactions (today and
-/// yesterday in both tiers, plus a few late arrivals).
+/// yesterday in each tier, plus a few late arrivals).
 const OPEN_FILES: usize = 8;
 
 /// A day file no transaction touched for this long is closed (`quiet`):
@@ -97,6 +97,8 @@ pub struct DayWriter {
     fallback_day: String,
     /// Bytes committed since take_written (budget::take_written).
     written: u64,
+    /// The log file of each day this transaction writes.
+    log_files: HashMap<String, String>,
     /// layout::replacements when `files` were last known to be current.
     replacements: u64,
 }
@@ -126,6 +128,7 @@ impl DayWriter {
             clock: 0,
             fallback_day: today(),
             written: 0,
+            log_files: HashMap::new(),
             replacements: layout::replacements(),
         };
         let r = w.recover()?;
@@ -208,6 +211,7 @@ impl DayWriter {
     pub fn begin(&mut self) -> rusqlite::Result<()> {
         self.meta.execute_batch("BEGIN IMMEDIATE")?;
         self.in_txn.clear();
+        self.log_files.clear();
         self.drop_deleted();
         // A day rewritten since (storage::compact, which holds meta's lock to
         // do it) is another file: a row written to the old one is lost.
@@ -309,6 +313,22 @@ impl DayWriter {
             Ok(r) => tracing::warn!(dir = %self.dir.display(), rows = r.rows, "commit failed part way; uncommitted rows removed"),
             Err(e) => tracing::error!(dir = %self.dir.display(), error = %e, "commit failed part way and recovery failed; it runs again at the next open"),
         }
+    }
+
+    /// The file that takes `day`'s rows of `tier`.
+    fn file_of(&mut self, tier: Tier, day: String) -> Result<usize, WriteError> {
+        if tier != Tier::Logs {
+            return self.file(tier, &day);
+        }
+        let name = match self.log_files.get(&day) {
+            Some(n) => n.clone(),
+            None => {
+                let n = layout::log_file(&self.dir, &day, layout::LOG_FILE_BYTES);
+                self.log_files.insert(day, n.clone());
+                n
+            }
+        };
+        self.file(tier, &name)
     }
 
     fn file(&mut self, tier: Tier, day: &str) -> Result<usize, WriteError> {
@@ -428,12 +448,12 @@ impl Target for DayWriter {
             _ => None,
         };
         let day = day.unwrap_or_else(|| self.fallback_day.clone());
-        self.file(tier, &day)
+        self.file_of(tier, day)
     }
 
     fn route_at(&mut self, table: &'static str, at: &str) -> Result<usize, WriteError> {
         let day = day_of(at).map_or_else(|| self.fallback_day.clone(), str::to_string);
-        self.file(Tier::of(table), &day)
+        self.file_of(Tier::of(table), day)
     }
 
     fn conn(&self, file: usize) -> &Connection {

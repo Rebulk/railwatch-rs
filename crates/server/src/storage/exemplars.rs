@@ -65,7 +65,8 @@ pub fn copy(dir: &Path, day: &str, slowest: usize) -> rusqlite::Result<Copied> {
             [slowest as i64],
         )? as i64;
         let mut rows = 0i64;
-        for t in DETAIL_TABLES {
+        // Logs too: those written to detail files before logs had their own.
+        for t in DETAIL_TABLES.iter().chain(&["logs"]) {
             let cols: Vec<String> = core
                 .prepare(&format!("SELECT name FROM pragma_table_info('{t}', 'd')"))?
                 .query_map([], |r| r.get::<_, String>(0))?

@@ -10,7 +10,8 @@ data/telemetry/<slug>/meta.sqlite3              rollups, release_health, ingest_
                                                 query_shapes, export_destinations, export_deliveries
 data/telemetry/<slug>/core/YYYY-MM-DD.sqlite3   executions, exceptions, sessions, health_samples,
                                                 processes, ingest_batches, profiles, every other row table
-data/telemetry/<slug>/detail/YYYY-MM-DD.sqlite3 queries, cache_events, view_renders, logs (+ logs_fts), spans
+data/telemetry/<slug>/detail/YYYY-MM-DD.sqlite3 queries, cache_events, view_renders, spans
+data/telemetry/<slug>/logs/YYYY-MM-DD.sqlite3   logs (+ logs_fts) of the week from that Monday
 ```
 
 Every file is a full gem-schema tenant file (same DDL, same
@@ -43,7 +44,9 @@ index) and the aggregates (`reader::aggregate`); docs/PERF.md, "Slow
 dashboard pages". Readers re-attach when a day file appears or is deleted (checked on
 pool checkout). `SQLITE_MAX_ATTACHED` is raised to 125
 (`.cargo/config.toml`): 90 days x 2 tiers would not fit, but detail is 7
-days, so 30-day retention is 1 + 30 + 7 = 38 files, 90 days 98.
+days and logs are weekly. Counting the day or week each tier is part way
+through, 30-day retention is 1 meta + 31 core + 8 detail + 6 logs = 46 files,
+90 days 1 + 91 + 8 + 14 = 114, and 90 days with 168 of logs 125.
 
 **Slugs are never reused** (GA review 2026-11-19, T1). The environment's
 slug names its telemetry directory, its source maps
@@ -120,6 +123,7 @@ ingest_batches 2, no id twice; the retry answers `committed` (or
 | tier | files | default | knob |
 |---|---|---|---|
 | detail | `detail/<day>` | 7 days | `RAILWATCH_DETAIL_RETENTION_DAYS` |
+| logs | `logs/<monday>` | as core | `RAILWATCH_LOG_RETENTION_DAYS` (at most 168) |
 | core | `core/<day>` | the account's `retention_days` (30), capped | `RAILWATCH_CORE_RETENTION_DAYS_MAX` (90) |
 | rollups, release_health | meta, DELETE | 13 months | (PruneTelemetryJob's) |
 
@@ -133,10 +137,21 @@ executions and every errored one (RollupJob's predicate: request status
 their queries, cache events, view renders, logs (re-indexed) and spans. A
 marker in the core file's `ar_internal_metadata` makes the copy idempotent.
 
+**Logs have files of their own** because they are a small share of the bytes
+and wanted for longest. In the detail files they went with the queries: on
+rebulk-system about 20,000 lines a day, some 10 MB, were deleted with 6 GB of
+detail after a day. A file covers a week, so that 168 days of them fit
+`SQLITE_MAX_ATTACHED` beside 90 days of core (a reader leaves out the oldest log
+files past that limit), and ends early, at a day's end, once it is over 256 MB, so that the size budget has something to delete on a server that logs
+a lot. Log lines written before this stay in the detail files and are read
+from there until those go. A server older than this does not read
+`logs/`: after a rollback those lines are missing until it is upgraded again.
+
 **Size budget** (`storage/budget.rs`, off by default): `max_data_bytes`
 deletes whole day files past the budget, oldest detail day across all
-environments first, then the oldest core day with its detail day (no
-exemplar copy: the point is space); never today's files, meta or the control
+environments first, then the oldest core day with its detail day, then
+the oldest log file (by age among the core days where an environment's logs are
+more than its core; no exemplar copy: the point is space); never today's files, meta or the control
 DB. Under the lock as above, every 10 s and at start, and at once when
 ingest crosses the budget: each ingest writer adds what it commits (SQLite's
 count of WAL frames written, doubled for the checkpoint that later grows the

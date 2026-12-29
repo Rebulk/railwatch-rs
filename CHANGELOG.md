@@ -7,6 +7,13 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- New log lines are kept as long as requests by default, instead of being
+  deleted with the queries after 7 days or as soon as the disk budget was
+  reached. `RAILWATCH_LOG_RETENTION_DAYS` sets another length, shorter or
+  longer, up to 168 days. They have files of their own now, which
+  `RAILWATCH_MAX_DATA_BYTES` deletes last, or by age among the requests where
+  the logs are the larger part. Lines written before the upgrade still go with
+  the queries.
 - Railwatch keeps an audit trail of who changed access to it: sign-ins, API
   tokens, members, invitations, integrations and ingest tokens, with the
   person, address, request and time. Changes written straight to the

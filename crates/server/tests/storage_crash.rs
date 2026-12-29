@@ -88,7 +88,8 @@ fn gzip(b: &[u8]) -> Vec<u8> {
 }
 
 /// `n` requests, each with 3 queries and 2 logs, alternating between 23:59
-/// yesterday and 00:00:30 today (UTC), so one batch writes four day files.
+/// yesterday and 00:00:30 today (UTC), so one batch writes four day files
+/// and the log file of each day's week.
 fn batch(n: usize, tag: &str) -> (Vec<u8>, usize) {
     let all: Value = serde_json::from_str(include_str!("fixtures/wire_fixtures.json")).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -145,9 +146,12 @@ struct Counts {
     batches: i64,
     distinct_ids: bool,
     day_files: usize,
+    log_files: usize,
 }
 
 fn counts(data: &Path) -> Counts {
+    use railwatch_server::storage::layout::{Tier, days};
+    let dir = data.join("telemetry/crash-env");
     let c = railwatch_server::dashboard::pool::open_tenant_reader(&data.join("telemetry"), "crash-env").unwrap();
     let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     let distinct = ["executions", "queries", "logs", "ingest_batches"]
@@ -162,7 +166,8 @@ fn counts(data: &Path) -> Counts {
         receipts: n("SELECT COUNT(*) FROM ingest_receipts"),
         batches: n("SELECT COUNT(*) FROM ingest_batches"),
         distinct_ids: distinct,
-        day_files: railwatch_server::storage::layout::all_files(&data.join("telemetry/crash-env")).len() - 1,
+        day_files: days(&dir, Tier::Core).len() + days(&dir, Tier::Detail).len(),
+        log_files: days(&dir, Tier::Logs).len(),
     }
 }
 
@@ -221,6 +226,8 @@ fn scenario(point: &str) -> Value {
     assert_eq!(c.batches, 2, "{point}: ingest_batches");
     assert!(c.distinct_ids, "{point}: an id appears twice across day files");
     assert_eq!(c.day_files, 4, "{point}: yesterday + today, core + detail");
+    // One week's file, or two when today is a Monday.
+    assert!((1..=2).contains(&c.log_files), "{point}: {} log files", c.log_files);
     assert_eq!(records, 40 * 6);
     eprintln!(
         "{point}: executions {} queries {} logs {} fts {} receipts {} batches {} (expected {req}/{}/{}/{}/2/2)",
