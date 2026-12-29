@@ -7,6 +7,10 @@ tag is a release candidate (marked pre-release, not "latest", so
 
 ## Unreleased
 
+- Railwatch says when its own backups stop: one alert after an hour without a
+  successful backup, one a day while it lasts, and one when they work again.
+  No alert rule is needed. A server with several accounts names the one to
+  tell in `RAILWATCH_OPERATOR_ACCOUNT`.
 - `RAILWATCH_MAX_DATA_BYTES` counts a batch before its sender is answered. A
   sender that sent again at once could have one more batch written over the
   limit.

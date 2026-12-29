@@ -1563,7 +1563,9 @@
               "monitor_down",
               "monitor_recovered",
               "security_incident",
-              "security_digest"
+              "security_digest",
+              "backups_stopped",
+              "backups_recovered"
             ],
             "description": "Restrict to one alert event."
           },
