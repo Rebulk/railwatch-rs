@@ -40,19 +40,19 @@ md-5 = "0.11"
 base64 = "0.23"
 uuid = { version = "1", features = ["v4", "v7"] }
 getrandom = "0.4"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 tracing = "0.1"
 # Alerts (Phase 2): signed webhooks, Slack, optional SMTP, title_pattern regexes.
 hmac = "0.13"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 # Solid Queue schedules (fugit's cron and "every ..." forms) for CheckScheduledTasksJob.
-croner = "4"
+croner = "5"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 # Phase 3: the web app (control DB, auth, Inertia shell, assets, cable).
 laravel-rust.workspace = true
-matchit = "0.8"
+matchit = "0.9"
 # The framework adapter exposes the custom session hook for Railwatch cookies.
 inertia-laravel-rust = { version = "0.1.2", default-features = false, features = ["axum"] }
 bcrypt = "0.19"
@@ -60,7 +60,7 @@ subtle = "2"
 chacha20poly1305 = "0.11"
 include_dir = "0.7"
 toml = "1.2"
-rpassword = "7"
+rpassword = "8"
 libc = "0.2"
 form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
@@ -79,10 +79,10 @@ oauth2 = { version = "5", default-features = false, features = ["reqwest", "rust
 # (release_signature.rs) against the embedded public-good trust root.
 # Without aws-lc-rs: signatures are checked with ring (already here) through
 # sigstore-crypto's CryptoProvider, prehashed ECDSA with p256/p384.
-sigstore-verify = { version = "0.16", default-features = false }
-sigstore-trust-root = { version = "0.16", default-features = false }
-sigstore-crypto = { version = "0.16", default-features = false }
-sigstore-types = "0.16"
+sigstore-verify = { version = "0.18", default-features = false }
+sigstore-trust-root = { version = "0.18", default-features = false }
+sigstore-crypto = { version = "0.18", default-features = false }
+sigstore-types = "0.18"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 
